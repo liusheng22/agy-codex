@@ -1,0 +1,27 @@
+name: Test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        python: ["3.9", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Run tests from outside the repository
+        run: cd /tmp && python3 -m unittest discover -s "$GITHUB_WORKSPACE/tests" -v
+      - name: Check skill copies
+        run: diff -u SKILL.md skills/agy-codex/SKILL.md
+      - name: Validate JSON manifests
+        run: |
+          python3 -m json.tool plugin.json > /dev/null
+          python3 -m json.tool mcp_config.json > /dev/null

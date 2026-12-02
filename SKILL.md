@@ -1,0 +1,47 @@
+---
+name: agy-codex
+description: In Antigravity (agy) or another MCP client, delegate project implementation or read-only review to the local Codex CLI when the user requests Codex or the project enables handoff. Handle pure Q&A and plan-only requests locally without calling Codex. 用户指定 Codex 或项目启用交接时，用于项目实施或只读审查。纯问答、仅要方案时由当前会话作答，不调用 Codex。
+---
+
+# AGY Codex for Antigravity (`agy`)
+
+## Prepare the handoff
+
+Use the user's language for the task, progress reports and final result. Include the authorized goal, relevant files, constraints and runnable acceptance checks. Use `read` for review and `apply` for authorized changes. For screenshots, pass readable local image paths in `images` and explain in `task` what Codex should examine or reproduce.
+
+Before editing a Git repository, check `git status --short` and `git worktree list`. Identify existing edits and dependencies. A new worktree starts from a commit. Account for any uncommitted inputs the task needs.
+
+Only the operator sets `AGY_CODEX_APPLY_SANDBOX` in the executor environment. When an `AGY_CODEX_*` setting is unset or blank, its `CODEX_EXECUTOR_*` alias is used. `apply` defaults to `workspace-write` and can opt into `danger-full-access`. `read` always uses `read-only`.
+
+- Run independent `read` jobs in parallel in the same directory. Read jobs have no concurrency limit.
+- For independent Git edits, use `worktree: true`. Inspect each returned `worktree_path` before integrating and testing the changes together.
+- For concurrent in-place `apply` jobs, pass `allow_concurrent: true` and assign disjoint `write_scope` lists. Include generated outputs. If any writer declares a scope, every concurrent writer must declare one.
+- A single Codex task can use native subagents if its environment supports them. Specify independent scopes and have the parent Codex session collect, integrate and verify their work.
+
+## Start, monitor and recover
+
+Call `start_codex` with an absolute `workdir`, a self-contained `task` and the chosen `mode`. Pass `model`, `effort`, `profile` and `timeout` when specified. Use `add_dirs` for additional directories the task needs. Keep the returned `job_id`. Sessions persist by default. Use `ephemeral: true` for a one-off job that needs no follow-up. The `ephemeral` and `worktree` options are mutually exclusive.
+
+Call `get_codex_result` with only `job_id`. Repeat if still running. Each call waits for completion for up to 55 seconds by default (`AGY_CODEX_MAX_WAIT` sets the window). Intermediate commands do not wake the host model.
+
+For parallel jobs, prefer one `wait_codex_jobs` call with their `job_ids`. It wakes on the first completion. Continue with `running_job_ids`, or pass `wait_all: true` to wait for all jobs within the window.
+
+Only for an explicit live update or a suspected stall, pass `wait_seconds: 0` with `include_progress: true` or an `after_progress` cursor. For incremental events, start at 0 and advance to `last_progress.seq`.
+
+After `/compact`, an MCP restart or `agy --resume`, use `list_codex_jobs` and `get_codex_result` to recover the job from its persisted `<job_id>.jsonl` record. Check the finished result or `interrupted` status, inspect partial work, then use the saved `session_id` to resume remaining work. `AGY_CODEX_STATE_DIR` selects the ledger directory.
+
+Use `cancel_codex` when the user stops the task or continued execution would compound a known mistake. Confirm the final status and inspect partial edits.
+
+For a launch, registration or CLI capability failure, run `python3 scripts/doctor.py` from the executor installation and address the failing check. For task errors, use the reported command, file or test failure to diagnose the cause.
+
+## Verify and follow up
+
+In the default restricted sandboxes, especially on macOS, keep Chrome and other GUI apps on the host. Verify rendered pages and WebGL in the host browser and pass screenshots via `images` for follow-up.
+
+On hosts such as Antigravity (`agy`) with a fast, lightweight subagent, you may delegate dispatch, quiet polling and evidence collection, including running agreed tests and gathering `git diff --stat` and relevant diff snippets. The primary model must plan the work, inspect critical diffs and behavior, and decide final acceptance.
+
+Read the files and diff hunks needed for the decision. Avoid repeat full-file reads before and after Codex. Between independent milestones, use `/compact` or start a fresh conversation.
+
+Inspect `files_changed` and any `scope_violations` in the returned `worktree_path` or original directory. Apply results include shell writes from Git or directory snapshots. `files_changed_complete: false` signals a missing or truncated scan. With `files_changed_shared_workdir: true`, verify which writer made each edit.
+
+Check critical diffs, commands and behavior against the acceptance criteria. Confirm review findings against source. For rework, pass the saved `session_id`, effective workdir, mode and concrete failure to `start_codex`. Verify the fix and report outstanding gaps in the user's language.

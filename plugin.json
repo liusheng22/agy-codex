@@ -1,0 +1,17 @@
+{
+  "name": "agy-codex",
+  "displayName": "AGY Codex",
+  "logo": "assets/logo.svg",
+  "version": "2.3.0",
+  "description": "Native Antigravity (agy) plugin and MCP server to delegate project implementation and read-only reviews to your local Codex CLI, then verify the results in your current conversation.",
+  "author": {"name": "liusheng22", "url": "https://github.com/liusheng22"},
+  "homepage": "https://github.com/liusheng22/agy-codex",
+  "repository": "https://github.com/liusheng22/agy-codex",
+  "category": "Developer Tools",
+  "keywords": ["antigravity", "agy", "codex", "mcp", "code-review", "git-worktree"],
+  "license": "MIT",
+  "suggestedPrompts": [
+    "请让 Codex 只读审查当前项目的改动，并核对发现。",
+    "请让 Codex 实施这个修复，运行测试并验收结果。"
+  ]
+}

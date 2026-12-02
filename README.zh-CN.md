@@ -1,0 +1,222 @@
+[English](README.md) | 简体中文
+
+# AGY Codex
+
+AGY Codex（`agy-codex`）是 Antigravity (`agy`) 原生插件，可将项目实施或只读审查交给本机 Codex CLI，并在同一个对话中跟进任务、核对结果。其他 MCP 客户端也可以连接插件附带的 stdio 服务。
+
+## 工作原理
+
+```mermaid
+flowchart LR
+    U[用户] <--> C["Antigravity (agy) 或其他 MCP 客户端"]
+    S[SKILL.md] -. 交接指引 .-> C
+    C <-->|MCP 标准输入输出| M[scripts/server.py]
+    M <-->|任务进程与事件| E[scripts/execute.py]
+    E <-->|任务与 JSONL 事件| X[Codex CLI]
+    X <--> W[工作区或 Git 工作树]
+```
+
+客户端传入完整的任务描述和项目绝对路径。v2.2.0 为每次启动分配 `job_id`，在内存中跟踪任务，并将记录保存到独立的 `<job_id>.jsonl`。Codex 沿用本地认证、服务商和模型配置。持久化的 Codex `session_id` 可供后续任务续接同一次对话。
+
+## 环境要求
+
+| 组件 | 支持范围 | 本机核对版本 |
+| --- | --- | --- |
+| Python | 3.9 及以上，仅使用标准库 | 3.9.6、3.14.6 |
+| Codex CLI | 已完成本地配置，支持 `exec --json` 和 `--sandbox`。续接会话、图片及托管工作树需要 CLI 支持对应功能。 | `codex-cli 0.172.0` |
+| Antigravity (`agy`) CLI | 原生插件和下文的 `agy` 命令需要此 CLI。其他支持 MCP stdio 的客户端可以使用独立服务。 | `agy 1.5.21` |
+| 操作系统 | macOS 与 Linux 使用 POSIX 进程组。原生 Windows 使用备用进程终止方式，尚未经本机验证。如需在 Windows 使用 POSIX 行为，可在同一个 WSL 环境中运行客户端、Python 和 Codex。 | macOS |
+
+## 安装
+
+### 方案 A — Antigravity (`agy`) 原生插件
+
+从 GitHub 直接安装插件，即可一起安装 Skill 并注册 MCP 服务。
+
+```sh
+agy plugin install https://github.com/liusheng22/agy-codex
+agy plugin list
+```
+
+安装前可运行 `agy plugin validate --strict https://github.com/liusheng22/agy-codex` 校验远端插件。也可以从本地克隆安装。
+
+```sh
+git clone https://github.com/liusheng22/agy-codex
+cd agy-codex
+agy plugin install "$PWD"
+agy plugin list
+```
+
+从手工注册切换过来时，用 `agy mcp remove` 加原先注册的服务名移除重复工具。进入需要审查或修改的项目，新开一个 Antigravity (`agy`) 会话。
+
+### 方案 B — 独立 Skill 与手工 MCP 注册
+
+保留根目录的 `SKILL.md` 及完整的 `scripts/` 目录。以下命令从仓库根目录执行，把两者安装到 agy 的默认用户 Skill 目录，并从安装位置注册 MCP 服务。
+
+```sh
+skill_dir="$HOME/.gemini/config/skills/agy-codex"
+mkdir -p "$skill_dir"
+cp SKILL.md "$skill_dir/"
+cp -R scripts "$skill_dir/"
+agy mcp add agy-codex python3 "$skill_dir/scripts/server.py"
+agy mcp list
+```
+
+其他支持 Skill 的平台可以把同一套文件放入自己的 Skill 目录。对于使用 `mcpServers` 配置的客户端，把下面的条目合并到 MCP 配置里，将脚本路径换成实际安装位置的绝对路径。如果客户端使用其他配置格式，填写相同的 stdio 命令和参数即可。
+
+```json
+{
+  "mcpServers": {
+    "agy-codex": {
+      "command": "python3",
+      "args": ["/absolute/path/to/agy-codex/scripts/server.py"]
+    }
+  }
+}
+```
+
+修改配置后重启客户端或重新加载配置。示例提供项目级交接规则、可复用的 agy Agent 和恢复对话时使用的 Hook。[项目规则](examples/agy-project-rule.md) · [agy 配置指南](examples/agy-cli-setup.md)
+
+### 验证安装
+
+在仓库根目录或独立 Skill 的安装目录运行诊断脚本。自动化检查可使用 JSON 输出。
+
+```sh
+python3 scripts/doctor.py
+python3 scripts/doctor.py --json
+```
+
+JSON 报告包含 `ok` 和 `checks`。退出码为零表示 Python 和 Codex 核心检查通过，可选 CLI 功能及 agy 集成的结果见对应检查项。在客户端确认能找到 `start_codex`、`get_codex_result`、`wait_codex_jobs`、`cancel_codex` 和 `list_codex_jobs` 五个工具。下面的对话可以实际检验工具连接和模型访问。
+
+## Antigravity (`agy`) 完整交接示例
+
+在空临时目录里打开 agy。以下是一次示例对话和客户端对应的工具调用。将示例中的目录替换为 `pwd` 输出的绝对路径，编号以工具实际返回为准。
+
+```sh
+demo_dir="$(mktemp -d)"
+cd "$demo_dir"
+pwd
+agy
+```
+
+1. **用户**「`/agy-codex` 请让 Codex 创建 `check.txt`，内容恰好为 `ok` 加一个换行。读回文件，核对内容。」
+2. **客户端**调用 `start_codex`，传入 `{"workdir":"/absolute/path/to/demo","task":"创建 check.txt，内容恰好为 ok 加一个换行，并验证。","mode":"apply"}`，保存返回的 `job_id`。
+3. **客户端**调用 `get_codex_result`，只传 `{"job_id":"JOB_ID"}`，静默等待任务结束，默认最多等 55 秒。若返回 `running`，重复同一调用。需要即时查看进度时，再加上 `"wait_seconds":0` 和 `"include_progress":true`。
+4. **客户端**收到 `completed` 后读取摘要，在示例目录执行 `printf 'ok\n' | cmp - check.txt`。**核对通过后回复**「Codex 已创建 `check.txt`，内容恰好是 `ok` 加一个换行。」
+5. **用户**「继续刚才的 Codex 会话，解释你怎么验证的。」**客户端**再次调用 `start_codex`，传入相同的 `workdir`、新的 `task`、`mode: "read"` 和上次结果中的 `session_id`。客户端轮询**新的** `job_id`，再转述验证方法。
+
+审查截图时，可以传入 `"images":["/absolute/path/to/checkout.png"]`，并在任务里指出要核查的现象，例如指定屏幕宽度下按钮是否被截断。运行 Codex 的机器需要能读取图片文件。
+
+## 在同一目录并行执行
+
+| 任务 | 操作方式 |
+| --- | --- |
+| 独立只读审查 | 对同一 `workdir` 启动多个 `mode: "read"` 任务，也可以与实施任务同时运行。将这些编号一起传给 `wait_codex_jobs`。 |
+| 独立修改 Git 项目 | 在至少有一次提交的仓库中，为每个任务设置 `mode: "apply"` 和 `worktree: true`。按返回的 `worktree_path` 核对改动，再合入目标分支。如果同时出现多个工作树且事件无法确认归属，需手工核对。 |
+| 在原目录修改 | 使用 `allow_concurrent: true`，为各任务分配互不重叠的 `write_scope`，含生成文件和测试输出。只要有一个任务声明范围，其他并发写任务也必须声明。双方均省略时沿用旧版并发行为。有 HEAD 提交的仓库会返回优先使用工作树的提示。 |
+| 一个任务包含多个独立部分 | 如果本机 Codex 配置支持原生子 Agent，可在同一个 Codex 任务中指定分工，由主 Agent 汇总和验收。MCP 客户端只需跟踪主任务。 |
+
+并发保护的范围是单个 MCP 服务进程。同一个 `session_id` 同时只能运行一个任务，只读任务也受此限制。等待当前轮次结束后即可续接。
+
+## 控制宿主 Token 消耗
+
+单任务只传编号，静默等待。多个任务用一次 `wait_codex_jobs` 查询，下次只传返回的 `running_job_ids`。后续步骤需要全部结果时，传 `wait_all: true`。仅在用户询问实时进度或怀疑任务停滞时查询详细事件。
+
+在 agy 等支持轻量子 Agent 的宿主中，可以委派子 Agent 派发任务、静默轮询、运行约定测试，并收集 `git diff --stat` 和关键差异片段。主模型负责规划、检查关键差异和实际行为，并作出最终验收判断。按需读取相关代码，避免反复通读整个文件。独立里程碑之间可执行 `/compact` 或开启新会话。
+
+## 工具参考
+
+| 工具 | 参数 | 返回值与用法 |
+| --- | --- | --- |
+| `start_codex` | 必填 `workdir` 和 `task`，可选参数见下表。 | 启动任务，返回 `job_id`。 |
+| `get_codex_result` | `job_id`，可选 `wait_seconds`（0–55 秒，默认值和上限由 `AGY_CODEX_MAX_WAIT` 设置）、`include_progress`（默认 `false`）、`after_progress`（非负整数）。 | 默认等到任务结束或本次等待到期。运行中仅返回编号、状态和耗时，有数据时附会话编号、最新事件序号与类型、变更文件数。结束时返回启动参数、结果和已报告的文件路径。传 `include_progress: true` 可查看最近最多 20 条事件及已报告的路径。传游标还会在有新事件时提前返回最近最多 20 条增量事件，下次使用 `last_progress.seq`。 |
+| `wait_codex_jobs` | 非空的 `job_ids` 数组，可选 `wait_seconds`（同上）、`wait_all` 和 `include_progress`（均默认 `false`）。 | 默认等任一任务结束，传 `wait_all: true` 则等全部结束，到达本次等待时限也会返回。结果含 `all_done`、已结束和运行中的编号，以及按输入顺序去重的任务快照。失败、取消或超时见各任务状态。 |
+| `cancel_codex` | `job_id` | 停止正在运行的任务。再次取消已结束的任务会返回原结果及 `already_finished: true`。取消后核查已写入的文件。 |
+| `list_codex_jobs` | 可选 `status`（默认 `all`，也可用 `running` 或 `finished`）及 `workdir`（绝对路径）。 | 返回内存和磁盘中的任务，包含编号、状态、工作目录和任务预览。可用返回的编号查询结果。 |
+
+`start_codex` 支持以下字段。
+
+| 字段 | 含义 |
+| --- | --- |
+| `workdir`、`task` | 已存在的项目目录绝对路径，以及非空、可独立理解的任务说明。请写明交付目标和验收方式。 |
+| `mode` | `read`（默认）始终使用 `read-only`，`apply` 默认使用 `workspace-write`。 |
+| `model`、`effort`、`profile` | 覆盖模型 ID、推理档位或本地 Codex 配置档案。执行器接受 `none`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max` 和 `ultra` 档位，实际选择还须由模型和服务商支持。 |
+| `timeout` | 整个任务的执行时限，以秒为单位，须为非负整数。`0` 表示不限时。 |
+| `session_id`、`ephemeral` | 提供已保存的 Codex 会话 ID，即可在该会话中继续新的任务。新会话默认持久化。无需后续续接的一次性任务可设置 `ephemeral: true`。 |
+| `images` | 随任务发送的本地图片路径列表。 |
+| `worktree` | `true` 让 Codex 在托管 Git 工作树中运行，默认 `false`。不能与 `ephemeral` 同时启用。 |
+| `add_dirs` | 通过 `--add-dir` 传给 Codex 的额外本地目录列表，只填写任务所需的目录。 |
+| `allow_concurrent` | 允许在同一个项目的原目录并发写入，默认 `false`。 |
+| `write_scope` | `apply` 可填写允许修改的文件或目录，如 `["src/parser", "tests/test_parser.py"]`。列表至少包含一项，路径可以尚未创建，解析后须在 `workdir` 或某个 `add_dirs` 内。启动时检查并发范围重叠，结束时通过 `scope_violations` 报告观察到的越界路径。 |
+
+`apply` 的 `files_changed` 合并 Codex 文件事件与 Git 或普通目录的前后快照，可捕获 shell 写入。事件路径优先，最多返回 200 个绝对路径。Git 快照能识别已有脏文件的后续修改和提交间差异。普通目录扫描跳过依赖、缓存和构建目录；超过 20,000 个文件时退回到事件记录。快照被截断或不可用时返回 `files_changed_complete: false`。若有 `files_changed_shared_workdir: true`，变更和越界清单都可能包含其他并发任务的写入。
+
+### 环境变量
+
+使用方案 A 的原生插件时，优先在 `~/.codex/config.toml` 中设置模型与推理档位，或在单次 `start_codex` 调用中传入 `model` 和 `effort`。也可在启动 `agy` 的 shell 中导出 `AGY_CODEX_*` 环境变量。
+
+MCP 服务进程读取以下环境变量。工具调用显式传入的参数优先。`AGY_CODEX_*` 变量未设置或为空白时，仍会读取对应的旧变量 `CODEX_EXECUTOR_*`。
+
+| 变量 | 含义 |
+| --- | --- |
+| `AGY_CODEX_BIN` | 要启动的 Codex 可执行文件。默认从 `PATH` 查找 `codex`。 |
+| `AGY_CODEX_APPLY_SANDBOX` | 仅由操作者设置。默认 `workspace-write`，显式设为 `danger-full-access` 可关闭 `apply` 的 Codex 沙箱。无效值会向标准错误输出警告并回退到默认值。 |
+| `AGY_CODEX_MODEL` | 默认 Codex 模型 ID。 |
+| `AGY_CODEX_EFFORT` | 默认推理档位。 |
+| `AGY_CODEX_PROFILE` | 默认的 Codex 命名配置档案。 |
+| `AGY_CODEX_TIMEOUT` | 默认执行时限，以秒为单位，默认为 `0`。 |
+| `AGY_CODEX_STATE_DIR` | 任务记录目录，默认使用 `$XDG_CACHE_HOME/agy-codex/jobs` 或 `~/.cache/agy-codex/jobs`。设为 `off` 或 `none` 可关闭持久化。目录不可写时退回内存。 |
+| `AGY_CODEX_MAX_WAIT` | 单次等待的默认秒数和上限。默认为 55，可设为 1–300。常见 MCP 客户端会在 60 秒后超时，agy 等支持较长请求的宿主可设为 120–150 秒。 |
+
+若两处均未指定模型、档位或配置档案，Codex 会沿用自身配置。手工注册 agy MCP 服务时，将各个 `--env` 放在服务名称前面。把示例中的 Codex 路径换成你本机 `command -v codex` 的输出。
+
+```sh
+agy mcp add --env AGY_CODEX_BIN=/absolute/path/to/codex \
+  --env AGY_CODEX_TIMEOUT=900 agy-codex python3 "$skill_dir/scripts/server.py"
+```
+
+### macOS 浏览器与 GUI 验证
+
+macOS 受限 Seatbelt 沙箱中启动 Chrome 等 GUI 应用包，即使传入 `--headless`，也可能在 `_RegisterApplication` 触发 `SIGABRT` 并弹出系统崩溃报告。第一层防护会在新受限会话中提示将 GUI 启动交给宿主。在宿主浏览器验证 DOM、页面渲染和 WebGL，需要复查时通过 `images` 传回截图。第三层防护检查已结束的命令：命令包含 `.app/Contents/MacOS/` 且退出码为 134 或 -6 时，结果的 `warnings` 会记录一次 `macos_sandbox_gui_app_crash`。
+
+需要在启动前拦截时，可启用第二层防护。将 GUI Hook 合并到**用户级** `~/.codex/hooks.json` 的 Bash `PreToolUse` 列表。Codex exec 会忽略未受信任项目的 `.codex/hooks.json`。将示例路径替换为实际绝对路径，并保留已有 Hook。第二项演示如何与已有的 RTK Hook 共存，仅在使用 RTK 时保留。
+在 codex-cli 0.172.0 中，添加 Hook 后须在交互式 `codex` 会话中确认信任更新后的 `~/.codex/hooks.json` 一次（信任记录保存在 `~/.codex/.hook-trust/`），在此之前 `codex exec` 会静默跳过新 Hook。
+
+```json
+{
+  "hooks": {
+    "PreToolUse": [{
+      "matcher": "Bash",
+      "hooks": [
+        {"type": "command", "command": "\"/absolute/path/to/agy-codex/examples/codex/block-sandbox-gui-apps.py\""},
+        {"type": "command", "command": "rtk hook codex"}
+      ]
+    }]
+  }
+}
+```
+
+启动器通过 `AGY_CODEX_SANDBOX` 和 `CODEX_EXECUTOR_SANDBOX` 将实际沙箱模式同时传给新旧 Codex Hook。Hook 仅在执行器创建的 macOS 受限沙箱中生效。诊断报告的 `checks.codex.apply_sandbox` 显示操作者设置。关闭沙箱的实施任务会在启动响应、最终结果和任务日志中记录 `"sandbox": "danger-full-access"`。
+
+### 直接运行执行器
+
+从仓库根目录把任务写入执行器的标准输入，默认只输出一条最终 JSON 结果。加上 `--stream` 可以查看运行中的进展。
+
+```sh
+printf '%s\n' 'List the main entry points.' | python3 scripts/execute.py --mode read --workdir "$PWD"
+```
+
+## 恢复与故障排查
+
+| 现象 | 排查方式 |
+| --- | --- |
+| 客户端看不到工具 | 重新打开客户端。方案 A 检查 `agy plugin list`，方案 B 检查 `agy mcp list`。手工注册时，确认脚本绝对路径正确且客户端能启动 `python3`。 |
+| Codex 启动或认证失败 | 用服务进程的环境运行诊断脚本。如果客户端的 `PATH` 不同，设置 `AGY_CODEX_BIN`。检查 Codex 服务商配置。使用登录方式认证时，可运行 `codex login status`。 |
+| `get_codex_result` 静默查询返回 `running` | 本次等待已到期，默认等 55 秒，可通过 `AGY_CODEX_MAX_WAIT` 调整。继续轮询同一编号。需要实时进度或排查停滞时，传 `wait_seconds: 0` 和 `include_progress: true`，可查看最近最多 20 条事件。 |
+| 客户端重连或遗失任务编号 | MCP 重启或 `agy --resume` 后，使用同一状态目录，调用 `list_codex_jobs` 和 `get_codex_result` 找回结果及 `session_id`。若缺少结束记录且启动进程已退出，状态为 `interrupted`。检查已有改动后，按需续接剩余工作。仍在运行的任务由原服务负责取消。 |
+| 任务超时或被取消 | 先检查实际文件和最近一次结果，再把剩余工作交给 Codex。中途取消或超时可能留下已做的部分修改。 |
+| 工作树、续接或图片选项报错 | 核对所选可执行文件的 `codex exec --help`、`codex exec resume --help` 和诊断报告的功能检查项，再按出错选项核对 Git 目录、会话 ID 或本地图片路径。 |
+
+每份记录保存最多 120 个字符的任务预览、会话编号更新和最终结果。磁盘保留最近 100 个已结束任务。要找回旧版保存在默认位置的记录，将 `AGY_CODEX_STATE_DIR` 指向原有的任务记录目录即可。
+
+[更新日志](CHANGELOG.md) · [MIT 许可证](LICENSE)

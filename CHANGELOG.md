@@ -1,0 +1,53 @@
+# Changelog
+
+## v2.3.0
+
+- Publicly released as **AGY Codex (`agy-codex`)** for Antigravity (`agy`). The plugin and MCP server use the new name. Configuration now uses `AGY_CODEX_*` variables, with backward-compatible `CODEX_EXECUTOR_*` fallbacks when the corresponding new variable is unset or blank. To recover jobs from the old default cache, point `AGY_CODEX_STATE_DIR` at the existing jobs directory.
+- Added the operator-only `AGY_CODEX_APPLY_SANDBOX` setting. `apply` defaults to `workspace-write` and accepts an explicit `danger-full-access` opt-in. `read` always uses `read-only`. The doctor reports the effective setting and unsandboxed jobs record it in responses and the ledger.
+- Starting GUI app bundles in restricted macOS sandboxes can trigger `SIGABRT` in `_RegisterApplication` and open crash dialogs. New sessions receive a prompt to leave GUI verification to the host (layer 1). Matching command exits add the deduplicated `macos_sandbox_gui_app_crash` warning (layer 3).
+- Added an optional Bash `PreToolUse` hook (layer 2) at `examples/codex/block-sandbox-gui-apps.py`. It is inactive outside restricted macOS executor jobs. Merge it into the user-level `~/.codex/hooks.json`. Codex exec ignores untrusted project `.codex/hooks.json` files. Substitute the script's absolute path and retain any existing hooks such as RTK.
+  With codex-cli 0.172.0, `codex exec` silently skips the new hook until you approve the updated `~/.codex/hooks.json` once in an interactive `codex` session (Codex records approval under `~/.codex/.hook-trust/`).
+
+```json
+{
+  "hooks": {
+    "PreToolUse": [{
+      "matcher": "Bash",
+      "hooks": [
+        {"type": "command", "command": "\"/absolute/path/to/agy-codex/examples/codex/block-sandbox-gui-apps.py\""},
+        {"type": "command", "command": "rtk hook codex"}
+      ]
+    }]
+  }
+}
+```
+
+## v2.2.0
+
+- Fixed launches with an explicit workdir after an in-place plugin upgrade removes the server's original working directory.
+- Apply-mode `files_changed` includes shell writes from Git or directory snapshots, with `worktree_path` when a managed worktree can be identified. `files_changed_complete: false` flags unavailable or truncated scans.
+- Concurrent in-place writers can declare disjoint `write_scope` paths. Terminal results report `scope_violations` and flag shared-directory snapshots with `files_changed_shared_workdir`. Git checkouts with a HEAD commit advise using worktrees for parallel writes.
+- Added per-job `<job_id>.jsonl` records under `CODEX_EXECUTOR_STATE_DIR` for recovery after an MCP restart or `agy --resume`. Clients can recover finished results, interrupted jobs and saved session IDs. Set the variable to `off` or `none` to use memory only.
+
+## v2.1.0
+
+- `get_codex_result` now waits for completion by default. Running replies report elapsed time and available progress and file counts. Use `include_progress: true` for recent events and file paths, or keep using `after_progress` for incremental updates.
+- Added `wait_codex_jobs` to wait for the first or all completions in one request. Both polling tools share a scheduler and leave request workers available.
+- The default and maximum wait per call are now 55 seconds. Set `CODEX_EXECUTOR_MAX_WAIT` to configure both from 1 to 300 seconds.
+- Updated host guidance for quiet polling, optional lightweight supervision, primary-model review and compacting between milestones.
+
+## v2.0.0
+
+- Added an agy plugin that installs the skill and its MCP server together, alongside the standalone skill and manual stdio installation.
+- Added `cancel_codex` and `list_codex_jobs`. Polling now exposes an incremental window of up to 20 progress events and the file paths reported by Codex.
+- Made new Codex sessions persistent by default. Use `session_id` for a follow-up job or `ephemeral: true` for one-off work.
+- Added image attachments, managed Git worktrees and additional workspace directories. Independent read-only jobs can share a directory. In-place writers have a concurrency guard and an explicit override.
+- Added `CODEX_EXECUTOR_BIN` for selecting the executable and `scripts/doctor.py` for diagnosing the local installation.
+- Added English and Simplified Chinese installation, handoff and recovery guides.
+
+## v1.0.0
+
+- Introduced the standalone handoff skill, local Codex launcher and stdio MCP server with `start_codex` and `get_codex_result`.
+- Supported read-only reviews and workspace edits with per-job selection of model, reasoning effort, profile and timeout.
+- Reported job status, the latest progress event and the final summary. Sessions ran in ephemeral mode and each directory admitted one active job per server.
+- Included examples for agy project rules, a reusable agent and a conversation-resume hook.

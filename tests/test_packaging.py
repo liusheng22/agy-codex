@@ -1,0 +1,136 @@
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+class PackagingTests(unittest.TestCase):
+    def test_plugin_manifest(self):
+        manifest = json.loads((ROOT / "plugin.json").read_text(encoding="utf-8"))
+        for field, value in {"name": "agy-codex", "displayName": "AGY Codex",
+                             "version": "2.3.0", "license": "MIT", "category": "Developer Tools"}.items():
+            self.assertEqual(manifest[field], value)
+        self.assertEqual(manifest["logo"], "assets/logo.svg")
+        self.assertTrue((ROOT / manifest["logo"]).is_file())
+        self.assertEqual(manifest["author"], {"name": "liusheng22", "url": "https://github.com/liusheng22"})
+        for field in ("homepage", "repository"):
+            self.assertEqual(manifest[field], "https://github.com/liusheng22/agy-codex")
+        self.assertIn("Native Antigravity (agy) plugin and MCP server", manifest["description"])
+        self.assertEqual(manifest["keywords"], ["antigravity", "agy", "codex", "mcp", "code-review", "git-worktree"])
+        prompts = manifest["suggestedPrompts"]
+        self.assertIsInstance(prompts, list)
+        self.assertTrue(prompts)
+        self.assertTrue(all(isinstance(item, str) and item.strip() for item in prompts))
+
+    def test_mcp_stdio_entrypoint(self):
+        config = json.loads((ROOT / "mcp_config.json").read_text(encoding="utf-8"))
+        self.assertEqual(list(config["mcpServers"]), ["agy-codex"])
+        server = config["mcpServers"]["agy-codex"]
+        self.assertEqual(server["command"], "python3")
+        self.assertEqual(server["args"], ["${PLUGIN_ROOT}/scripts/server.py"])
+        script = Path(server["args"][0].replace("${PLUGIN_ROOT}", str(ROOT)))
+        self.assertTrue(script.is_file())
+
+    def test_plugin_skill_matches_standalone_copy(self):
+        skill = ROOT / "SKILL.md"
+        native = ROOT / "skills/agy-codex/SKILL.md"
+        self.assertEqual(skill.read_bytes(), native.read_bytes())
+        self.assertLessEqual(len(skill.read_bytes().splitlines()), 50)
+        self.assertEqual(skill.read_bytes().splitlines()[:2], [b"---", b"name: agy-codex"])
+        self.assertIn(b"Antigravity (agy)", skill.read_bytes().splitlines()[2])
+
+
+class DoctorTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.private_value = "test-only-value-that-must-stay-private"
+        config = self.root / ".codex"
+        config.mkdir()
+        (config / "auth.json").write_text(json.dumps({"token": self.private_value}), encoding="utf-8")
+        (config / "config.toml").write_text(f'api_key = "{self.private_value}"', encoding="utf-8")
+        self.env = {name: os.environ[name] for name in ("SystemRoot", "COMSPEC", "PATHEXT")
+                    if name in os.environ}
+        self.env.update(HOME=str(self.root), USERPROFILE=str(self.root), PATH=str(self.root),
+                        MOCK_PYTHON=sys.executable, PYTHONUTF8="1", OPENAI_API_KEY=self.private_value)
+
+    def executable(self, name, body):
+        script = self.root / (name + ".py")
+        script.write_text("import os, sys\n" + body, encoding="utf-8")
+        if os.name == "nt":
+            launcher = self.root / (name + ".cmd")
+            launcher.write_text(f'@"%MOCK_PYTHON%" "%~dp0{script.name}" %*\n', encoding="utf-8")
+        else:
+            launcher = self.root / name
+            launcher.write_text(f'#!/bin/sh\nexec "$MOCK_PYTHON" "{script}" "$@"\n', encoding="utf-8")
+            launcher.chmod(0o755)
+        return launcher
+
+    def run_doctor(self, expected_status):
+        result = subprocess.run([sys.executable, str(ROOT / "scripts/doctor.py"), "--json"],
+                                env=self.env, capture_output=True, text=True, timeout=10)
+        self.assertNotIn(self.private_value, result.stdout + result.stderr)
+        self.assertEqual(result.returncode, expected_status, result.stdout + result.stderr)
+        report = json.loads(result.stdout)
+        self.assertIs(report["ok"], expected_status == 0)
+        self.assertIsInstance(report["checks"], dict)
+        return report
+
+    def test_successful_diagnosis_redacts_credentials(self):
+        codex = self.executable("fake-codex", '''if sys.argv[1:] == ["--version"]:
+    print("codex-cli 1.2.3")
+elif sys.argv[1:] == ["exec", "--help"]:
+    print("--json --sandbox --worktree resume --image")
+else:
+    sys.exit(1)
+''')
+        self.env["AGY_CODEX_BIN"] = str(codex)
+        self.executable("agy", '''if sys.argv[1:] == ["--version"]:
+    print("1.5.0")
+elif sys.argv[1:] == ["plugin", "list", "--json"]:
+    print('[{"name":"agy-codex"}]')
+elif sys.argv[1:] == ["mcp", "list"]:
+    print("agy-codex", os.environ["OPENAI_API_KEY"])
+else:
+    sys.exit(1)
+''')
+        checks = self.run_doctor(0)["checks"]
+        self.assertEqual(checks["codex"]["version"], "1.2.3")
+        self.assertEqual(checks["codex"]["apply_sandbox"], "workspace-write")
+        for flag in ("--json", "--sandbox", "--worktree", "resume", "--image"):
+            self.assertIs(checks["codex"]["features"][flag], True)
+        for field in ("auth.json", "config.toml", "OPENAI_API_KEY"):
+            self.assertIs(checks["credentials"][field], True)
+        self.assertTrue(all(checks["agy"]["registration"].values()))
+
+    def test_doctor_binary_fallback_and_precedence(self):
+        legacy = self.executable("legacy-codex", 'print("1.0.0 --json --sandbox")')
+        primary = self.executable("primary-codex", 'print("2.0.0 --json --sandbox")')
+        self.env["CODEX_EXECUTOR_BIN"] = str(legacy)
+        for value, expected in ((None, legacy), ("  ", legacy), (str(primary), primary)):
+            with self.subTest(value=value):
+                if value is not None:
+                    self.env["AGY_CODEX_BIN"] = value
+                self.assertEqual(self.run_doctor(0)["checks"]["codex"]["path"], str(expected))
+
+    def test_doctor_reports_effective_apply_sandbox_even_without_codex(self):
+        for raw, expected in (("danger-full-access", "danger-full-access"), ("invalid", "workspace-write")):
+            with self.subTest(raw=raw):
+                self.env["AGY_CODEX_APPLY_SANDBOX"] = raw
+                self.assertEqual(self.run_doctor(1)["checks"]["codex"]["apply_sandbox"], expected)
+
+    def test_missing_codex_exits_one_with_json(self):
+        report = self.run_doctor(1)
+        self.assertFalse(report["checks"]["codex"]["path"])
+        self.assertTrue(report["advice"])
+
+
+if __name__ == "__main__":
+    unittest.main()

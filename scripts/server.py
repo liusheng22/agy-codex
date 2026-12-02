@@ -1,0 +1,657 @@
+#!/usr/bin/env python3
+"""Expose the local Codex launcher over MCP stdio."""
+
+import json
+import math
+import os
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import uuid
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+from functools import partial
+from pathlib import Path
+
+from execute import (APPLY_SANDBOX, DEFAULT_EFFORT, DEFAULT_MODEL, DEFAULT_PROFILE, EFFORTS,
+                     SANDBOX, env_value, git_head, git_root)
+from ledger import Ledger, StoredJob, utc_now
+
+
+def parse_max_wait():
+    value = env_value("MAX_WAIT")
+    if not value:
+        return 55
+    try:
+        seconds = int(value)
+    except ValueError:
+        print("Warning: AGY_CODEX_MAX_WAIT must be an integer. Using 55.", file=sys.stderr)
+        return 55
+    limit = max(1, min(300, seconds))
+    if limit != seconds:
+        print(f"Warning: AGY_CODEX_MAX_WAIT clamped to {limit}.", file=sys.stderr)
+    return limit
+
+
+def tool(name, description, properties, required=()):
+    return {
+        "name": name,
+        "description": description,
+        "inputSchema": {"type": "object", "properties": properties,
+                        "required": list(required), "additionalProperties": False},
+    }
+
+
+MAX_WAIT_SECONDS = parse_max_wait()
+DEFAULT_WAIT_SECONDS = MAX_WAIT_SECONDS
+WAIT_SECONDS = {"type": "integer", "minimum": 0, "maximum": MAX_WAIT_SECONDS,
+                "default": DEFAULT_WAIT_SECONDS}
+STRING = {"type": "string", "minLength": 1, "pattern": r"\S"}
+STRINGS = {"type": "array", "items": STRING}
+FLAG = {"type": "boolean", "default": False}
+TOOLS = [
+    tool("start_codex", "Start a local Codex task and return its job ID.", {
+        "workdir": {**STRING, "description": "Absolute path to the project directory."},
+        "task": STRING,
+        "mode": {"type": "string", "enum": list(SANDBOX), "default": "read"},
+        "model": STRING,
+        "effort": {"type": "string", "enum": list(EFFORTS)},
+        "profile": STRING,
+        "timeout": {"type": "integer", "minimum": 0,
+                    "description": "Execution timeout in seconds, or zero for no limit."},
+        "session_id": {**STRING, "description": "Resume this existing Codex session."},
+        "ephemeral": {**FLAG, "description": "Run without persisting a new session."},
+        "images": {**STRINGS, "description": "Image paths to attach to the prompt."},
+        "worktree": {**FLAG, "description": "Run in a separate Git worktree."},
+        "add_dirs": {**STRINGS, "description": "Additional directories for the sandbox."},
+        "write_scope": {**STRINGS, "minItems": 1, "description": "Allowed file or directory paths for apply mode; checked for overlap on concurrent writes and audited on completion."},
+        "allow_concurrent": {**FLAG, "description": "Allow concurrent writes to disjoint files in the same project."},
+    }, ("workdir", "task")),
+    tool("get_codex_result", "Get a job result or wait for completion or progress after a cursor.", {
+        "job_id": STRING,
+        "wait_seconds": WAIT_SECONDS,
+        "after_progress": {"type": "integer", "minimum": 0,
+                           "description": "Last observed progress sequence number."},
+        "include_progress": {**FLAG, "description": "Include detailed progress events and file lists while running."},
+    }, ("job_id",)),
+    tool("cancel_codex", "Stop a running job or return its existing final result.", {
+        "job_id": STRING,
+    }, ("job_id",)),
+    tool("list_codex_jobs", "List known jobs, optionally filtered by status or project directory.", {
+        "status": {"type": "string", "enum": ["all", "running", "finished"], "default": "all"},
+        "workdir": {**STRING, "description": "Absolute path to the project directory."},
+    }),
+    tool("wait_codex_jobs", "Wait for any or all listed jobs to finish.", {
+        "job_ids": {**STRINGS, "minItems": 1, "description": "Job IDs to wait for."},
+        "wait_seconds": WAIT_SECONDS,
+        "wait_all": {**FLAG, "description": "Wait until all listed jobs finish instead of waking on the first completion."},
+        "include_progress": {**FLAG, "description": "Include detailed progress events and file lists for running jobs."},
+    }, ("job_ids",)),
+]
+SCHEMAS = {entry["name"]: entry["inputSchema"] for entry in TOOLS}
+
+
+def validate_value(key, value, spec):
+    kind = spec["type"]
+    expected = {"string": str, "integer": int, "boolean": bool, "array": list}[kind]
+    if type(value) is not expected:
+        raise ValueError(f"{key} must be a JSON {kind}.")
+    if kind == "string" and spec.get("minLength") and not value.strip():
+        raise ValueError(f"{key} must be a non-empty string.")
+    if "enum" in spec and value not in spec["enum"]:
+        raise ValueError(f"{key} must be one of {', '.join(spec['enum'])}.")
+    if "minimum" in spec and value < spec["minimum"]:
+        raise ValueError(f"{key} must be at least {spec['minimum']}.")
+    if "maximum" in spec and value > spec["maximum"]:
+        raise ValueError(f"{key} must be at most {spec['maximum']}.")
+    if kind == "array":
+        if "minItems" in spec and len(value) < spec["minItems"]:
+            raise ValueError(f"{key} must contain at least {spec['minItems']} item(s).")
+        for item in value:
+            validate_value(f"{key} item", item, spec["items"])
+
+
+def validate_arguments(name, arguments):
+    if not isinstance(name, str) or name not in SCHEMAS:
+        raise ValueError("Unknown tool.")
+    if not isinstance(arguments, dict):
+        raise ValueError("arguments must be an object.")
+    schema = SCHEMAS[name]
+    for key in schema["required"]:
+        if key not in arguments:
+            raise ValueError(f"Missing required argument: {key}")
+    for key, value in arguments.items():
+        if key not in schema["properties"]:
+            raise ValueError(f"Unknown argument: {key}")
+        validate_value(key, value, schema["properties"][key])
+
+
+MAX_FINISHED_JOBS = 100
+jobs = {}
+jobs_lock = threading.RLock()
+changed = threading.Condition(jobs_lock)
+stdout_lock = threading.Lock()
+ledger = Ledger()
+
+
+def paths_overlap(a, b):
+    return a == b or a in b.parents or b in a.parents
+
+
+class Job:
+    def __init__(self, workdir, task, selection, session_id, worktree, write_scope, argv):
+        self.job_id = uuid.uuid4().hex[:12]
+        self.workdir = workdir
+        self.task_preview = task.strip()[:120]
+        self.selection = selection
+        self.requested_session = self.session_id = session_id
+        self.worktree = worktree
+        self.worktree_path = None
+        self.write_scope = write_scope
+        self.shared_workdir_write = False
+        self.started = time.monotonic()
+        self.finished = None
+        self.result = None
+        self.stopping = False
+        self.events = deque(maxlen=200)
+        self.files = {}
+        stderr = tempfile.TemporaryFile()
+        try:
+            with tempfile.TemporaryFile(mode="w+", encoding="utf-8") as request:
+                request.write(task)
+                request.seek(0)
+                self.process = subprocess.Popen(
+                    argv, cwd=str(workdir), stdin=request, stdout=subprocess.PIPE, stderr=stderr,
+                    encoding="utf-8", errors="replace",
+                    creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0,
+                )
+            ledger.append(self.job_id, "started", job_id=self.job_id, workdir=str(workdir),
+                          selection=selection, worktree=worktree, write_scope=list(map(str, write_scope)),
+                          task_preview=self.task_preview, pid=self.process.pid, started_at=utc_now(),
+                          session_id=session_id)
+            self.reader = threading.Thread(target=self.collect, args=(stderr,), daemon=True)
+            self.reader.start()
+        except BaseException:
+            stderr.close()
+            if hasattr(self, "process"):
+                self.process.terminate()
+                self.process.wait()
+                self.process.stdout.close()
+            raise
+
+    def record_files(self, paths):
+        if isinstance(paths, list):
+            for path in paths:
+                if len(self.files) >= 200:
+                    break
+                if isinstance(path, str):
+                    self.files[path] = None
+
+    def record_session(self, session_id):
+        if session_id and session_id != self.session_id:
+            self.session_id = session_id
+            ledger.append(self.job_id, "session", session_id=session_id, at=utc_now())
+
+    def audit_scope(self):
+        base = self.worktree_path or self.workdir
+        allowed = list(self.write_scope)
+        if self.worktree_path:
+            root = git_root(self.workdir) or self.workdir
+            allowed.extend(self.worktree_path / p.relative_to(root)
+                           for p in self.write_scope if p.is_relative_to(root))
+        violations = {}
+        for name in self.files:
+            path = Path(os.path.realpath(base / name))
+            if not any(path.is_relative_to(scope) for scope in allowed):
+                violations[str(path)] = None
+        return list(violations)
+
+    def collect(self, stderr):
+        result = None
+        with stderr, self.process.stdout as output:
+            try:
+                for line in output:
+                    event = json.loads(line)
+                    if not isinstance(event, dict):
+                        continue
+                    progress = event.get("progress")
+                    if isinstance(progress, dict):
+                        with changed:
+                            seq = self.events[-1]["seq"] + 1 if self.events else 1
+                            at = utc_now()
+                            self.events.append({**progress, "seq": seq, "at": at})
+                            self.record_session(progress.get("session_id"))
+                            self.record_files(progress.get("files"))
+                            changed.notify_all()
+                    elif "status" in event:
+                        result = event
+                self.process.wait()
+                if result is None:
+                    stderr.seek(max(0, stderr.tell() - 1600))
+                    error = stderr.read().decode("utf-8", "replace").strip()
+                    result = {"status": "failed", "error": error or "Launcher returned no result."}
+            except (OSError, ValueError) as exc:
+                self.process.terminate()
+                self.process.wait()
+                result = {"status": "failed", "error": str(exc)}
+        with changed:
+            if self.stopping and result["status"] == "failed":
+                result = {**result, "status": "cancelled"}
+            self.record_session(result.get("session_id"))
+            if isinstance(result.get("files_changed"), list):
+                self.files.clear()
+                self.record_files(result["files_changed"])
+            if result.get("worktree_path"):
+                self.worktree_path = Path(result["worktree_path"])
+            if self.files:
+                result["files_changed"] = list(self.files)
+                if self.write_scope:
+                    violations = self.audit_scope()
+                    if violations:
+                        result["scope_violations"] = violations
+            if self.shared_workdir_write:
+                result["files_changed_shared_workdir"] = True
+            self.result = result
+            self.finished = time.monotonic()
+            ledger.append(self.job_id, "finished", result=result, session_id=self.session_id,
+                          elapsed_seconds=self.elapsed(), finished_at=utc_now())
+            prune_finished()
+            ledger.prune(MAX_FINISHED_JOBS)
+            changed.notify_all()
+
+    def request_stop(self):
+        # execute.py forwards this signal to the private Codex process group.
+        if self.stopping or self.process.poll() is not None:
+            return
+        self.stopping = True
+        try:
+            if os.name == "nt":
+                try:
+                    self.process.send_signal(signal.CTRL_BREAK_EVENT)
+                    return
+                except OSError:
+                    pass
+            self.process.terminate()
+        except ProcessLookupError:
+            pass
+
+    def elapsed(self):
+        return int((self.finished if self.finished is not None else time.monotonic()) - self.started)
+
+    def ready(self, cursor):
+        return self.result is not None or (
+            cursor is not None and self.events and self.events[-1]["seq"] > cursor
+        )
+
+    def snapshot(self, cursor=None, include_progress=False):
+        snapshot = {"job_id": self.job_id, "elapsed_seconds": self.elapsed()}
+        if self.session_id is not None:
+            snapshot["session_id"] = self.session_id
+        detailed = include_progress or cursor is not None
+        if self.result is None and not detailed:
+            if self.events:
+                snapshot["progress_seq"] = self.events[-1]["seq"]
+                snapshot["last_progress_kind"] = self.events[-1]["kind"]
+            if self.files:
+                snapshot["files_changed_count"] = len(self.files)
+            return {**snapshot, "status": "running"}
+
+        if detailed and self.events:
+            snapshot["last_progress"] = self.events[-1]
+        if cursor is not None:
+            snapshot["progress_events"] = [e for e in self.events if e["seq"] > cursor][-20:]
+        elif include_progress:
+            snapshot["progress_events"] = list(self.events)[-20:]
+        if self.files:
+            snapshot["files_changed"] = list(self.files)
+        return {**self.selection, **(self.result or {"status": "running"}), **snapshot}
+
+
+def start_codex(workdir, task, mode="read", model=DEFAULT_MODEL, effort=DEFAULT_EFFORT,
+                profile=DEFAULT_PROFILE, timeout=None, session_id=None, ephemeral=False,
+                images=(), worktree=False, add_dirs=(), allow_concurrent=False, write_scope=None):
+    if worktree and ephemeral:
+        raise ValueError("worktree cannot be combined with ephemeral.")
+    if write_scope is not None and mode != "apply":
+        raise ValueError("write_scope is only supported when mode is apply.")
+    path = Path(workdir)
+    if not path.is_absolute() or not path.is_dir():
+        raise ValueError("workdir must be an absolute path to an existing directory.")
+    path = path.resolve()
+    selection = {"mode": mode}
+    if mode == "apply" and APPLY_SANDBOX == "danger-full-access":
+        selection["sandbox"] = APPLY_SANDBOX
+    argv = [sys.executable, str(Path(__file__).with_name("execute.py")), "--stream",
+            "--workdir", str(path), "--mode", mode]
+    for key, value in (("model", model), ("effort", effort), ("profile", profile)):
+        if value is not None:
+            validate_value(key, value, SCHEMAS["start_codex"]["properties"][key])
+            selection[key] = value
+            argv.append(f"--{key}={value}")
+    if session_id is not None:
+        argv.append(f"--session-id={session_id}")
+    if timeout is not None:
+        argv.extend(["--timeout", str(timeout)])
+    if ephemeral:
+        argv.append("--ephemeral")
+    if worktree:
+        argv.append("--worktree")
+    for image in images:
+        image_path = path / image
+        if not image_path.is_file():
+            raise ValueError(f"images must contain existing files: {image_path}")
+        argv.append(f"--image={image_path}")
+    roots = [path]
+    for directory in add_dirs:
+        directory_path = (path / directory).resolve()
+        if not directory_path.is_dir():
+            raise ValueError(f"add_dirs must contain existing directories: {directory_path}")
+        argv.append(f"--add-dir={directory_path}")
+        roots.append(directory_path)
+    scope = []
+    if write_scope is not None:
+        validate_value("write_scope", write_scope, SCHEMAS["start_codex"]["properties"]["write_scope"])
+        scope = list(dict.fromkeys((path / entry).resolve(strict=False) for entry in write_scope))
+        for entry in scope:
+            if not any(entry.is_relative_to(root) for root in roots):
+                raise ValueError(f"write_scope path is outside workdir and add_dirs: {entry}")
+
+    warn_git = mode == "apply" and allow_concurrent and not worktree and git_head(path)
+    with jobs_lock:
+        peers = []
+        for job in jobs.values():
+            if job.result is not None:
+                continue
+            if session_id is not None and session_id in (job.requested_session, job.session_id):
+                raise ValueError(f"Session {session_id} is in use by job {job.job_id}. "
+                                 "Wait for it to finish or use cancel_codex.")
+            if (mode == "apply" and not worktree and job.workdir == path
+                    and job.selection["mode"] == "apply" and not job.worktree):
+                if not allow_concurrent:
+                    raise ValueError(f"Job {job.job_id} is writing to this project. Use worktree:true "
+                                     "or allow_concurrent:true with disjoint write_scope, "
+                                     "or use cancel_codex or wait for completion.")
+                if bool(scope) != bool(job.write_scope):
+                    raise ValueError(f"Conflict with job {job.job_id}: both concurrent in-place jobs "
+                                     "must declare disjoint write_scope or use worktree:true.")
+                for entry in scope:
+                    for other in job.write_scope:
+                        if paths_overlap(entry, other):
+                            raise ValueError(f"write_scope {entry} overlaps {other} of job {job.job_id}.")
+                peers.append(job)
+        job = Job(path, task, selection, session_id, worktree, scope, argv)
+        for peer in peers:
+            peer.shared_workdir_write = job.shared_workdir_write = True
+        jobs[job.job_id] = job
+        prune_finished()
+        response = {**job.selection, **job.snapshot()}
+        if warn_git:
+            response["warning"] = "Git repository detected; prefer worktree:true for isolated parallel writes."
+        return response
+
+
+def prune_finished():
+    finished = sorted((job for job in jobs.values() if job.finished is not None),
+                      key=lambda job: job.finished)
+    for job in finished[:max(0, len(finished) - MAX_FINISHED_JOBS)]:
+        del jobs[job.job_id]
+
+
+def lookup(job_id):
+    job = jobs.get(job_id) or ledger.load(job_id)
+    if job is None:
+        raise ValueError(f"Unknown job: {job_id}")
+    return job
+
+
+def blocking_poll(predicate, build_response, wait_seconds, refresh=False):
+    deadline = time.monotonic() + wait_seconds
+    while not predicate():
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        changed.wait(min(0.5, remaining) if refresh else remaining)
+    return build_response()
+
+
+def poll_targets(targets, ready, response, wait_seconds, poll):
+    external = [i for i, job in enumerate(targets) if isinstance(job, StoredJob) and job.result is None]
+    if not external:
+        return poll(ready, response, wait_seconds)
+
+    def refresh():
+        for i in external:
+            targets[i] = ledger.load(targets[i].job_id) or targets[i]
+        return ready()
+
+    return poll(refresh, response, wait_seconds, refresh=True)
+
+
+def get_codex_result(job_id, wait_seconds=DEFAULT_WAIT_SECONDS, after_progress=None,
+                     include_progress=False, *, poll=blocking_poll):
+    with changed:
+        targets = [lookup(job_id)]
+        return poll_targets(targets, lambda: targets[0].ready(after_progress),
+                            lambda: targets[0].snapshot(after_progress, include_progress), wait_seconds, poll)
+
+
+def wait_codex_jobs(job_ids, wait_seconds=DEFAULT_WAIT_SECONDS, wait_all=False,
+                    include_progress=False, *, poll=blocking_poll):
+    with changed:
+        targets = [lookup(job_id) for job_id in dict.fromkeys(job_ids)]
+        done = all if wait_all else any
+
+        def build_response():
+            finished = [job.job_id for job in targets if job.result is not None]
+            running = [job.job_id for job in targets if job.result is None]
+            return {"status": "running" if running else "completed", "all_done": not running,
+                    "finished_job_ids": finished, "running_job_ids": running,
+                    "jobs": [job.snapshot(include_progress=include_progress) for job in targets]}
+
+        return poll_targets(targets, lambda: done(job.result is not None for job in targets),
+                            build_response, wait_seconds, poll)
+
+
+def finish_stopping(job, deadline):
+    try:
+        job.process.wait(timeout=max(0, deadline - time.monotonic()))
+    except subprocess.TimeoutExpired:
+        job.process.kill()
+        job.process.wait()
+    job.reader.join()
+
+
+def cancel_codex(job_id):
+    with jobs_lock:
+        job = lookup(job_id)
+        if job.result is not None:
+            return {**job.snapshot(), "already_finished": True}
+        if isinstance(job, StoredJob):
+            raise ValueError(f"Job {job_id} is owned by another active MCP server process "
+                             "and cannot be cancelled from this server.")
+        job.request_stop()
+    finish_stopping(job, time.monotonic() + 3.5)
+    with jobs_lock:
+        return job.snapshot()
+
+
+def list_codex_jobs(status="all", workdir=None):
+    path = None
+    if workdir is not None:
+        path = Path(workdir)
+        if not path.is_absolute():
+            raise ValueError("workdir must be an absolute path.")
+        path = path.resolve()
+    rows = []
+    with jobs_lock:
+        known = dict(jobs)
+        for record in ledger.paths():
+            if record.stem not in known:
+                stored = ledger.load(record.stem)
+                if stored:
+                    known[record.stem] = stored
+        for job in known.values():
+            running = job.result is None
+            if ((path is not None and path != job.workdir) or (status == "running" and not running)
+                    or (status == "finished" and running)):
+                continue
+            rows.append({"job_id": job.job_id, "status": "running" if running else job.result["status"],
+                         "mode": job.selection["mode"], "workdir": str(job.workdir),
+                         "worktree": job.worktree, "session_id": job.session_id,
+                         "elapsed_seconds": job.elapsed(), "task_preview": job.task_preview,
+                         "last_progress": job.events[-1] if job.events else None})
+    return {"status": "completed", "jobs": rows}
+
+
+def tool_result(data, failed=None):
+    if failed is None:
+        failed = data["status"] not in ("completed", "running")
+    return {"content": [{"type": "text", "text": json.dumps(data, ensure_ascii=False)}],
+            "isError": failed}
+
+
+def dispatch(method, params, poll=blocking_poll):
+    if method == "initialize":
+        return {"protocolVersion": params.get("protocolVersion", "2025-03-26"),
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "agy-codex", "version": "2.3.0"}}
+    if method == "ping":
+        return {}
+    if method == "tools/list":
+        return {"tools": TOOLS}
+    if method == "tools/call":
+        name = params.get("name")
+        arguments = params.get("arguments", {})
+        try:
+            validate_arguments(name, arguments)
+            handlers = {"start_codex": start_codex, "get_codex_result": get_codex_result,
+                        "cancel_codex": cancel_codex, "list_codex_jobs": list_codex_jobs,
+                        "wait_codex_jobs": wait_codex_jobs}
+            if name in ("get_codex_result", "wait_codex_jobs"):
+                arguments = {**arguments, "poll": poll}
+            data = handlers[name](**arguments)
+            if data is None:
+                return None  # The long-poll scheduler owns this response.
+            return tool_result(data, False if name == "cancel_codex" else None)
+        except (OSError, TypeError, ValueError) as exc:
+            return tool_result({"status": "failed", "error": str(exc)})
+    raise KeyError(method)
+
+
+def send(request_id, **fields):
+    message = json.dumps({"jsonrpc": "2.0", "id": request_id, **fields})
+    with stdout_lock:
+        print(message, flush=True)
+
+
+class LongPolls:
+    """Multiplex waits on progress and deadlines without occupying request workers."""
+
+    def __init__(self):
+        self.pending = []
+        self.closed = False
+        self.thread = threading.Thread(target=self.run)
+        self.thread.start()
+
+    def add(self, request_id, predicate, build_response, wait_seconds, refresh=False):
+        # The caller holds changed from target lookup through registration.
+        self.pending.append((request_id, predicate, build_response, time.monotonic() + wait_seconds, refresh))
+        changed.notify_all()
+
+    def run(self):
+        while True:
+            with changed:
+                if self.closed and not self.pending:
+                    return
+                ready, waiting = [], []
+                now = time.monotonic()
+                for entry in self.pending:
+                    request_id, predicate, build_response, deadline, refresh = entry
+                    if self.closed or predicate() or deadline <= now:
+                        ready.append((request_id, build_response()))
+                    else:
+                        waiting.append(entry)
+                self.pending = waiting
+                if not ready:
+                    deadline = min((entry[3] for entry in waiting), default=None)
+                    if any(entry[4] for entry in waiting):
+                        deadline = min(deadline, now + 0.5)
+                    changed.wait(None if deadline is None else max(0, deadline - time.monotonic()))
+                    continue
+            for request_id, data in ready:
+                send(request_id, result=tool_result(data))
+
+    def close(self):
+        with changed:
+            self.closed = True
+            changed.notify_all()
+        self.thread.join()
+
+
+def handle(request, polls):
+    if not isinstance(request, dict):
+        send(None, error={"code": -32600, "message": "Invalid Request"})
+        return
+    method = request.get("method")
+    if not isinstance(method, str) or not method.strip():
+        send(request.get("id"), error={"code": -32600, "message": "Invalid Request"})
+        return
+    if "id" not in request:
+        return
+    request_id = request["id"]
+    params = request.get("params", {})
+    if not isinstance(params, dict):
+        send(request_id, error={"code": -32602, "message": "Invalid params"})
+        return
+    try:
+        result = dispatch(method, params, partial(polls.add, request_id))
+    except KeyError:
+        send(request_id, error={"code": -32601, "message": "Method not found"})
+    except Exception as exc:
+        send(request_id, error={"code": -32603, "message": str(exc)})
+    else:
+        if result is not None:
+            send(request_id, result=result)
+
+
+def main():
+    ledger.prune(MAX_FINISHED_JOBS)
+    polls = LongPolls()
+    workers = ThreadPoolExecutor(max_workers=16)
+    if os.name == "posix":
+        signal.signal(signal.SIGTERM, signal.default_int_handler)
+    try:
+        for line in sys.stdin.buffer:
+            try:
+                request = json.loads(line.decode("utf-8"), parse_float=finite_number,
+                                     parse_constant=finite_number)
+            except (ValueError, RecursionError):
+                send(None, error={"code": -32700, "message": "Parse error"})
+                continue
+            workers.submit(handle, request, polls)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        workers.shutdown(wait=True)
+        with jobs_lock:
+            running = [job for job in jobs.values() if job.result is None]
+            for job in running:
+                job.request_stop()
+        deadline = time.monotonic() + 3.0
+        for job in running:
+            finish_stopping(job, deadline)
+        polls.close()
+
+
+def finite_number(text):
+    number = float(text)
+    if not math.isfinite(number):
+        raise ValueError("Non-finite JSON number")
+    return number
+
+
+if __name__ == "__main__":
+    main()

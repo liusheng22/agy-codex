@@ -1,0 +1,826 @@
+"""Exercise the MCP server and launcher through their normal stdio interfaces."""
+
+import json
+import os
+import queue
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import uuid
+from datetime import datetime
+from pathlib import Path
+
+if __package__:
+    from .git_fixture import make_repo
+else:
+    from git_fixture import make_repo
+
+
+THIS_FILE = Path(__file__).resolve()
+SERVER = THIS_FILE.parents[1] / "scripts" / "server.py"
+
+
+def lock_file(handle):
+    """Use an OS-owned lock so the test can observe the mock process exiting."""
+    if os.name == "nt":
+        import msvcrt
+        handle.seek(0)
+        msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+    else:
+        import fcntl
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def mock_codex(argv):
+    state = Path(os.environ["MOCK_CODEX_STATE"])
+    task = sys.stdin.read().splitlines()[-1]
+    session = argv[-2] if "resume" in argv else str(uuid.uuid4())
+
+    def emit(kind, **payload):
+        print(json.dumps({"type": kind, **payload}), flush=True)
+
+    with (state / (task + ".lock")).open("a+b") as handle:
+        lock_file(handle)
+        (state / (task + ".json")).write_text(json.dumps({
+            "argv": argv, "cwd": os.getcwd(),
+        }), encoding="utf-8")
+        if (state / (task + ".fail")).exists():
+            emit("turn.failed", error={"message": "mock failure"})
+            return
+        emit("thread.started", thread_id=session)
+        emit("turn.started")
+        deadline = time.monotonic() + 30
+        burst = state / (task + ".burst")
+        while not (state / (task + ".finish")).exists() and not (state / "finish-all").exists():
+            if time.monotonic() > deadline:
+                raise RuntimeError("Mock Codex timed out")
+            if burst.exists():
+                burst.unlink()
+                for index in range(30):
+                    emit("item.completed", item={
+                        "type": "file_change", "status": "completed",
+                        "changes": [{"path": "file-{}.txt".format(index)}],
+                    })
+            time.sleep(0.01)
+        writes = state / (task + ".writes")
+        if writes.exists():
+            base = Path.cwd()
+            if "--worktree" in argv:
+                base = state / "managed tree"
+                subprocess.run(["git", "worktree", "add", "--detach", str(base)], check=True)
+            for name in json.loads(writes.read_text()):
+                path = base / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(task)
+        emit("item.completed", item={"type": "agent_message", "text": task})
+        emit("turn.completed")
+
+
+class ServerTest(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+        self.repo = self.root / "project"
+        self.repo.mkdir()
+        if os.name == "nt":
+            launcher = self.root / "codex.cmd"
+            launcher.write_text('@echo off\n"%MOCK_CODEX_PYTHON%" "%MOCK_CODEX_SCRIPT%" --mock-codex %*\n')
+        else:
+            launcher = self.root / "codex"
+            launcher.write_text('#!/bin/sh\nexec "$MOCK_CODEX_PYTHON" "$MOCK_CODEX_SCRIPT" --mock-codex "$@"\n')
+            launcher.chmod(0o755)
+        self.env = {k: v for k, v in os.environ.items() if not k.startswith(("AGY_CODEX_", "CODEX_EXECUTOR_"))}
+        self.env.update(
+            MOCK_CODEX_STATE=str(self.root), MOCK_CODEX_SCRIPT=str(THIS_FILE),
+            MOCK_CODEX_PYTHON=sys.executable, AGY_CODEX_BIN=str(launcher),
+            AGY_CODEX_STATE_DIR=str(self.root / "state"),
+            GIT_CEILING_DIRECTORIES=str(self.root),
+            TMPDIR=str(self.root), TMP=str(self.root), TEMP=str(self.root),
+            PYTHONUTF8="1",
+        )
+        self.stderr = tempfile.TemporaryFile()
+        self.addCleanup(self.stderr.close)
+        self.start_server()
+        self.addCleanup(self.stop_server)
+
+    def start_server(self):
+        self.server = subprocess.Popen(
+            [sys.executable, str(SERVER)], cwd=self.repo, env=self.env, stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE, stderr=self.stderr, encoding="utf-8", bufsize=1,
+        )
+        self.inbox = queue.Queue()
+        self.sequence = 0
+
+        def read_responses():
+            with self.server.stdout as stream:
+                for line in stream:
+                    self.inbox.put(line)
+            self.inbox.put(None)
+
+        self.reader = threading.Thread(target=read_responses, daemon=True)
+        self.reader.start()
+
+    def restart_server(self):
+        self.stop_server()
+        (self.root / "finish-all").unlink()
+        self.start_server()
+
+    def stop_server(self):
+        (self.root / "finish-all").touch()
+        self.server.stdin.close()
+        try:
+            self.server.wait(timeout=6)
+        except subprocess.TimeoutExpired:
+            self.server.kill()
+            self.server.wait(timeout=3)
+            self.fail("MCP server did not exit after EOF")
+        finally:
+            self.reader.join(2)
+
+    def write_line(self, line):
+        self.server.stdin.write(line + "\n")
+        self.server.stdin.flush()
+
+    def send(self, method, params=None):
+        self.sequence += 1
+        request = {"jsonrpc": "2.0", "id": self.sequence, "method": method}
+        if params is not None:
+            request["params"] = params
+        self.write_line(json.dumps(request))
+        return self.sequence
+
+    def receive(self, timeout=5):
+        try:
+            line = self.inbox.get(timeout=timeout)
+        except queue.Empty:
+            self.fail("Timed out waiting for an MCP response")
+        if line is None:
+            self.stderr.seek(0)
+            self.fail("Unexpected MCP EOF: " + self.stderr.read().decode(errors="replace"))
+        response = json.loads(line)
+        self.assertEqual(response["jsonrpc"], "2.0")
+        return response
+
+    def request(self, method, params=None):
+        request_id = self.send(method, params)
+        response = self.receive()
+        self.assertEqual(response["id"], request_id)
+        return response
+
+    def tool(self, name, expect_error=False, **arguments):
+        response = self.request("tools/call", {"name": name, "arguments": arguments})
+        return self.tool_data(response, expect_error)
+
+    def tool_data(self, response, expect_error=False):
+        result = response["result"]
+        self.assertEqual(result["content"][0]["type"], "text")
+        data = json.loads(result["content"][0]["text"])
+        self.assertEqual(result.get("isError", False), expect_error, data)
+        return data
+
+    def start(self, task, **options):
+        options.setdefault("workdir", str(self.repo))
+        result = self.tool("start_codex", task=task, **options)
+        self.assertEqual(result["status"], "running", result)
+        return result["job_id"]
+
+    def snapshot(self, job, wait=0, **options):
+        return self.tool("get_codex_result", job_id=job, wait_seconds=wait, **options)
+
+    def finish(self, job, task):
+        (self.root / (task + ".finish")).touch()
+        result = self.snapshot(job, wait=5)
+        self.assertEqual(result["status"], "completed", result)
+        return result
+
+    def mock_invocation(self, task):
+        path = self.root / (task + ".json")
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            try:
+                return json.loads(path.read_text(encoding="utf-8"))
+            except (FileNotFoundError, json.JSONDecodeError):
+                time.sleep(0.02)
+        self.fail("Mock Codex did not start task " + task)
+
+    def test_handshake_and_tool_catalog(self):
+        result = self.request("initialize", {"protocolVersion": "2025-03-26"})["result"]
+        self.assertEqual(result["serverInfo"], {"name": "agy-codex", "version": "2.3.0"})
+        self.assertEqual(result["protocolVersion"], "2025-03-26")
+        self.assertIn("tools", result["capabilities"])
+        self.assertEqual(self.request("ping")["result"], {})
+        tools = self.request("tools/list")["result"]["tools"]
+        self.assertCountEqual([t["name"] for t in tools], [
+            "start_codex", "get_codex_result", "list_codex_jobs", "cancel_codex", "wait_codex_jobs",
+        ])
+        for tool in tools:
+            self.assertIs(tool["inputSchema"]["additionalProperties"], False)
+            if tool["name"] == "start_codex":
+                self.assertNotIn("sandbox", tool["inputSchema"]["properties"])
+            if tool["name"] in ("get_codex_result", "wait_codex_jobs"):
+                props = tool["inputSchema"]["properties"]
+                self.assertEqual(props["wait_seconds"], {
+                    "type": "integer", "minimum": 0, "maximum": 55, "default": 55,
+                })
+                self.assertIs(props["include_progress"]["default"], False)
+            if tool["name"] == "wait_codex_jobs":
+                self.assertEqual(tool["inputSchema"]["required"], ["job_ids"])
+                self.assertEqual(props["job_ids"]["minItems"], 1)
+                self.assertIs(props["wait_all"]["default"], False)
+
+    def test_operator_sandbox_in_responses_and_ledger(self):
+        self.env["AGY_CODEX_APPLY_SANDBOX"] = "danger-full-access"
+        self.restart_server()
+        for mode, effective in (("apply", "danger-full-access"), ("read", "read-only")):
+            with self.subTest(mode=mode):
+                launch = self.tool("start_codex", workdir=str(self.repo), task=mode, mode=mode)
+                job = launch["job_id"]
+                argv = self.mock_invocation(mode)["argv"]
+                self.assertEqual(argv[argv.index("-s") + 1], effective)
+                final = self.finish(job, mode)
+                ledger = self.root / "state" / (job + ".jsonl")
+                records = list(map(json.loads, ledger.read_text().splitlines()))
+                for data in (launch, final, records[0]["selection"], records[-1]["result"]):
+                    if mode == "apply":
+                        self.assertEqual(data["sandbox"], effective)
+                    else:
+                        self.assertNotIn("sandbox", data)
+
+    def test_invalid_apply_sandbox_warns_and_keeps_workspace_write(self):
+        self.env["AGY_CODEX_APPLY_SANDBOX"] = "invalid"
+        self.restart_server()
+        job = self.start("fallback", mode="apply")
+        argv = self.mock_invocation("fallback")["argv"]
+        self.assertEqual(argv[argv.index("-s") + 1], "workspace-write")
+        self.assertNotIn("sandbox", self.finish(job, "fallback"))
+        self.stderr.seek(0)
+        warning = self.stderr.read().decode()
+        self.assertIn("AGY_CODEX_APPLY_SANDBOX", warning)
+        self.assertIn("workspace-write", warning)
+
+    def test_configured_max_wait_in_server_subprocess(self):
+        request = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}) + "\n"
+        for value, limit, warning in [
+            ("  ", 55, False), (" 120 ", 120, False), ("abc", 55, True),
+            ("0", 1, True), ("301", 300, True),
+        ]:
+            with self.subTest(value=value):
+                process = subprocess.run(
+                    [sys.executable, str(SERVER)], input=request, cwd=self.repo,
+                    env=dict(self.env, AGY_CODEX_MAX_WAIT=value),
+                    capture_output=True, text=True, check=True, timeout=5,
+                )
+                catalog = json.loads(process.stdout)["result"]["tools"]
+                specs = {tool["name"]: tool["inputSchema"]["properties"] for tool in catalog}
+                for name in ("get_codex_result", "wait_codex_jobs"):
+                    self.assertEqual(specs[name]["wait_seconds"], {
+                        "type": "integer", "minimum": 0, "maximum": limit, "default": limit,
+                    })
+                if warning:
+                    self.assertIn("AGY_CODEX_MAX_WAIT", process.stderr)
+                    self.assertIn(str(limit), process.stderr)
+                else:
+                    self.assertEqual(process.stderr, "")
+
+    def test_max_wait_environment_fallback_and_precedence(self):
+        self.env["CODEX_EXECUTOR_MAX_WAIT"] = "75"
+        for primary, expected in ((None, 75), ("  ", 75), ("90", 90)):
+            with self.subTest(primary=primary):
+                if primary is not None:
+                    self.env["AGY_CODEX_MAX_WAIT"] = primary
+                self.restart_server()
+                tools = self.request("tools/list")["result"]["tools"]
+                for tool in tools:
+                    if tool["name"] in ("get_codex_result", "wait_codex_jobs"):
+                        wait = tool["inputSchema"]["properties"]["wait_seconds"]
+                        self.assertEqual((wait["default"], wait["maximum"]), (expected, expected))
+
+    def test_protocol_errors_and_notifications(self):
+        for raw, expected_id, code in [
+            ("{", None, -32700), ("NaN", None, -32700), ("[]", None, -32600), ("null", None, -32600),
+            ('{"jsonrpc":"2.0","id":10,"method":42}', 10, -32600),
+            ('{"jsonrpc":"2.0","id":11}', 11, -32600),
+            ('{"jsonrpc":"2.0","id":12,"method":"ping","params":[]}', 12, -32602),
+            ('{"jsonrpc":"2.0","id":"foo","method":"unknown"}', "foo", -32601),
+        ]:
+            with self.subTest(raw=raw):
+                self.write_line(raw)
+                reply = self.receive()
+                self.assertEqual(reply["id"], expected_id)
+                self.assertEqual(reply["error"]["code"], code)
+        self.write_line(json.dumps({"jsonrpc": "2.0", "method": "tools/call", "params": {
+            "name": "start_codex", "arguments": {"workdir": str(self.repo), "task": "ignored"},
+        }}))
+        self.write_line('{"jsonrpc":"2.0","method":"notifications/initialized"}')
+        self.assertEqual(self.tool("list_codex_jobs")["jobs"], [])
+
+    def test_tool_argument_validation(self):
+        job = self.start("validation")
+        valid_start = {"workdir": str(self.repo), "task": "new"}
+        for name, valid, invalid in [
+            ("start_codex", valid_start, {
+                "workdir": ["relative", 3], "task": [" ", None], "mode": ["invalid"],
+                "effort": ["unknown"], "timeout": [True, -1], "model": [4],
+                "profile": [""], "session_id": [4, ""], "worktree": [1], "allow_concurrent": [0],
+                "images": ["image.png", [False]], "add_dirs": [42, [None]], "ephemeral": ["true"],
+                "sandbox": ["danger-full-access"],
+            }),
+            ("get_codex_result", {"job_id": job}, {
+                "job_id": [[], ""], "wait_seconds": [True, -1, 56, 1.5],
+                "after_progress": [False, -1], "include_progress": [1],
+            }),
+            ("list_codex_jobs", {}, {"status": ["unknown"], "workdir": [1]}),
+            ("cancel_codex", {"job_id": job}, {"job_id": [False, ""]}),
+        ]:
+            for key, values in dict(invalid, unexpected_field=[1]).items():
+                for value in values:
+                    with self.subTest(tool=name, key=key, value=value):
+                        response = self.request("tools/call", {
+                            "name": name, "arguments": dict(valid, **{key: value}),
+                        })
+                        if "error" in response:
+                            self.assertEqual(response["error"]["code"], -32602)
+                        else:
+                            self.assertIs(response["result"]["isError"], True)
+        self.finish(job, "validation")
+        self.assertEqual(self.snapshot(job, wait=25)["status"], "completed")
+        already_done = self.tool("cancel_codex", job_id=job)
+        self.assertEqual(already_done["status"], "completed")
+        self.assertEqual(already_done["summary"], "validation")
+        self.assertIs(already_done["already_finished"], True)
+
+    def test_invalid_paths_do_not_create_jobs(self):
+        (self.repo / "file").touch()
+        for key, value in [("images", "missing.png"), ("add_dirs", "missing-dir"),
+                           ("images", "."), ("add_dirs", "file")]:
+            with self.subTest(key=key, value=value):
+                result = self.tool("start_codex", expect_error=True, workdir=str(self.repo),
+                                   task="invalid-path", **{key: [value]})
+                self.assertIn(key, result["error"])
+                self.assertEqual(self.tool("list_codex_jobs")["jobs"], [])
+
+    def test_worktree_with_ephemeral_does_not_create_job(self):
+        result = self.tool("start_codex", expect_error=True, workdir=str(self.repo),
+                           task="invalid-combination", worktree=True, ephemeral=True)
+        self.assertEqual(result["error"], "worktree cannot be combined with ephemeral.")
+        self.assertEqual(self.tool("list_codex_jobs")["jobs"], [])
+
+    def test_attachment_paths_are_relative_to_job_workdir(self):
+        project = self.root / "another-project"
+        project.mkdir()
+        (project / "shot.png").touch()
+        (project / "extra").mkdir()
+        job = self.start("attachments", workdir=str(project), images=["shot.png"], add_dirs=["extra"])
+        argv = self.mock_invocation("attachments")["argv"]
+        self.assertEqual(argv[argv.index("-i") + 1], str(project / "shot.png"))
+        self.assertEqual(argv[argv.index("--add-dir") + 1], str(project / "extra"))
+        self.finish(job, "attachments")
+
+    def test_list_jobs_rejects_relative_workdir(self):
+        result = self.tool("list_codex_jobs", expect_error=True, workdir=".")
+        self.assertIn("absolute", result["error"])
+
+    def test_wait_jobs_validates_all_targets_upfront(self):
+        job = self.start("valid-target")
+        for arguments in [
+            {}, {"job_ids": []}, {"job_ids": job}, {"job_ids": [job, False]},
+            {"job_ids": [" "]}, {"job_ids": [job], "wait_seconds": False},
+            {"job_ids": [job], "wait_seconds": -1}, {"job_ids": [job], "wait_seconds": 56},
+            {"job_ids": [job], "include_progress": 1}, {"job_ids": [job], "wait_all": "true"},
+        ]:
+            with self.subTest(arguments=arguments):
+                self.tool("wait_codex_jobs", expect_error=True, **arguments)
+        self.finish(job, "valid-target")
+        result = self.tool("wait_codex_jobs", expect_error=True, job_ids=[job, "missing"])
+        self.assertEqual(result["error"], "Unknown job: missing")
+
+    def test_quiet_poll_stays_pending_through_burst_and_wakes_on_completion(self):
+        selection = {"mode": "apply", "model": "mock-model", "effort": "low", "profile": "testing"}
+        session = str(uuid.uuid4())
+        launch = self.tool("start_codex", workdir=str(self.repo), task="quiet",
+                           session_id=session, **selection)
+        job = launch["job_id"]
+        self.assertEqual(launch, {"job_id": job, "status": "running", **selection,
+                                  "session_id": session, "elapsed_seconds": launch["elapsed_seconds"]})
+        pending = self.send("tools/call", {"name": "get_codex_result", "arguments": {"job_id": job}})
+        (self.root / "quiet.burst").touch()
+        cursor = 0
+        files = [f"file-{i}.txt" for i in range(30)]
+        deadline = time.monotonic() + 5
+        while True:
+            self.assertLess(time.monotonic(), deadline)
+            detail = self.snapshot(job, wait=2, after_progress=cursor)
+            cursor = detail["last_progress"]["seq"]
+            if detail.get("files_changed") == files:
+                break
+
+        lean = self.snapshot(job)
+        self.assertEqual(lean, {"job_id": job, "status": "running", "session_id": session,
+                                "elapsed_seconds": lean["elapsed_seconds"], "progress_seq": cursor,
+                                "last_progress_kind": "files_changed", "files_changed_count": len(files)})
+        detail = self.snapshot(job, include_progress=True)
+        self.assertEqual(detail["files_changed"], files)
+        self.assertEqual(detail["progress_events"], self.snapshot(job, after_progress=0)["progress_events"])
+        self.assertEqual(len(detail["progress_events"]), 20)
+        self.assertEqual(detail["last_progress"], detail["progress_events"][-1])
+        self.assertEqual({key: detail[key] for key in selection}, selection)
+
+        (self.root / "quiet.finish").touch()
+        reply = self.receive()
+        self.assertEqual(reply["id"], pending)
+        terminal = self.tool_data(reply)
+        self.assertEqual(terminal, {"job_id": job, **selection, "status": "completed", "summary": "quiet",
+                                    "session_id": session, "elapsed_seconds": terminal["elapsed_seconds"],
+                                    "files_changed": [str(self.repo / name) for name in files]})
+        detail = self.snapshot(job, include_progress=True)
+        self.assertEqual(detail["last_progress"]["kind"], "agent_message")
+        self.assertEqual(detail["progress_events"][-1], detail["last_progress"])
+
+    def test_wait_deadlines_return_running_snapshots(self):
+        job = self.start("deadline")
+        start = time.monotonic()
+        single = self.send("tools/call", {"name": "get_codex_result",
+                                          "arguments": {"job_id": job, "wait_seconds": 1}})
+        batch = self.send("tools/call", {"name": "wait_codex_jobs",
+                                         "arguments": {"job_ids": [job], "wait_seconds": 1}})
+        replies = {}
+        for _ in range(2):
+            reply = self.receive()
+            self.assertGreaterEqual(time.monotonic() - start, 1)
+            replies[reply["id"]] = self.tool_data(reply)
+        self.assertEqual(replies[single]["status"], "running")
+        self.assertIs(replies[batch]["all_done"], False)
+        self.assertEqual(replies[batch]["finished_job_ids"], [])
+        self.assertEqual(replies[batch]["running_job_ids"], [job])
+
+    def test_wait_first_completion_and_ordered_snapshots(self):
+        slow = self.start("slow")
+        fast = self.start("fast")
+        ids = [slow, fast, slow]
+        self.snapshot(slow, wait=2, after_progress=0)
+        detail = self.tool("wait_codex_jobs", job_ids=ids, wait_seconds=0, include_progress=True)
+        self.assertEqual(detail["running_job_ids"], [slow, fast])
+        self.assertEqual(detail["jobs"][0]["last_progress"], detail["jobs"][0]["progress_events"][-1])
+        pending = self.send("tools/call", {"name": "wait_codex_jobs", "arguments": {"job_ids": ids}})
+        self.assertEqual(self.request("ping")["result"], {})
+        (self.root / "fast.finish").touch()
+        reply = self.receive()
+        self.assertEqual(reply["id"], pending)
+        group = self.tool_data(reply)
+        running, finished = group["jobs"]
+        self.assertEqual((group["status"], group["all_done"]), ("running", False))
+        self.assertEqual(group["finished_job_ids"], [fast])
+        self.assertEqual(group["running_job_ids"], [slow])
+        self.assertEqual((running["job_id"], finished["job_id"]), (slow, fast))
+        self.assertEqual(set(running), {"job_id", "status", "session_id", "elapsed_seconds",
+                                        "progress_seq", "last_progress_kind"})
+        self.assertEqual(running["status"], "running")
+        self.assertEqual(finished, self.snapshot(fast))
+
+    def test_wait_all_includes_failed_and_cancelled_jobs(self):
+        (self.root / "failure.fail").touch()
+        failed = self.start("failure")
+        cancelled = self.start("cancel")
+        success = self.start("success")
+        failure = self.tool("get_codex_result", expect_error=True, job_id=failed, include_progress=True)
+        self.assertEqual(failure["error"], "mock failure")
+        self.assertEqual(failure["progress_events"], [])
+        self.assertNotIn("last_progress", failure)
+        self.mock_invocation("cancel")
+        ids = [cancelled, success, failed]
+        pending = self.send("tools/call", {"name": "wait_codex_jobs",
+                                          "arguments": {"job_ids": ids, "wait_all": True}})
+        self.assertEqual(self.tool("cancel_codex", job_id=cancelled)["status"], "cancelled")
+        self.assertEqual(self.request("ping")["result"], {})
+        (self.root / "success.finish").touch()
+        reply = self.receive()
+        self.assertEqual(reply["id"], pending)
+        group = self.tool_data(reply)
+        self.assertEqual((group["status"], group["all_done"]), ("completed", True))
+        self.assertEqual(group["finished_job_ids"], ids)
+        self.assertEqual(group["running_job_ids"], [])
+        self.assertEqual([j["status"] for j in group["jobs"]], ["cancelled", "completed", "failed"])
+
+    def test_incremental_progress_history_and_files(self):
+        job = self.start("progress")
+        snapshot = self.snapshot(job, wait=3, after_progress=0)
+        previous = snapshot["last_progress"]["seq"]
+        (self.root / "progress.burst").touch()
+        deadline = time.monotonic() + 5
+        files = ["file-{}.txt".format(i) for i in range(30)]
+        while files[-1] not in snapshot["last_progress"].get("files", []):
+            self.assertLess(time.monotonic(), deadline)
+            snapshot = self.snapshot(job, wait=2, after_progress=previous)
+            self.assertGreater(snapshot["last_progress"]["seq"], previous)
+            self.assertTrue(all(event["seq"] > previous for event in snapshot["progress_events"]))
+            previous = snapshot["last_progress"]["seq"]
+        history = self.snapshot(job, after_progress=0)
+        events = history["progress_events"]
+        self.assertEqual(len(events), 20)
+        self.assertEqual(events[-1], history["last_progress"])
+        self.assertEqual([e["seq"] for e in events], list(range(previous - 19, previous + 1)))
+        for event in events:
+            self.assertIsNotNone(datetime.fromisoformat(event["at"].replace("Z", "+00:00")).tzinfo)
+        self.assertEqual(self.snapshot(job, after_progress=previous - 3)["progress_events"], events[-3:])
+        self.assertEqual(self.snapshot(job, after_progress=previous)["progress_events"], [])
+        self.assertCountEqual(self.finish(job, "progress")["files_changed"], [str(self.repo / p) for p in files])
+
+    def test_cancel_is_idempotent_unlocks_and_filters_jobs(self):
+        job = self.start("writer", mode="apply")
+        self.mock_invocation("writer")
+        elsewhere = self.root / "second-project"
+        elsewhere.mkdir()
+        other = self.start("reader", workdir=str(elsewhere))
+        for attempt in range(2):
+            result = self.tool("cancel_codex", job_id=job)
+            self.assertEqual(result["job_id"], job)
+            self.assertEqual(result["status"], "cancelled")
+            if attempt == 1:
+                self.assertIs(result["already_finished"], True)
+        with (self.root / "writer.lock").open("r+b") as handle:
+            lock_file(handle)
+        replacement = self.start("replacement", mode="apply")
+        for filters, expected in [
+            ({}, [job, other, replacement]), ({"status": "all"}, [job, other, replacement]),
+            ({"status": "running"}, [other, replacement]), ({"status": "finished"}, [job]),
+            ({"workdir": str(elsewhere)}, [other]),
+            ({"workdir": str(self.repo), "status": "running"}, [replacement]),
+        ]:
+            with self.subTest(filters=filters):
+                jobs = self.tool("list_codex_jobs", **filters)["jobs"]
+                self.assertCountEqual([item["job_id"] for item in jobs], expected)
+
+    def test_session_is_persistent_and_serializes_resumes(self):
+        first = self.start("launch")
+        first_argv = self.mock_invocation("launch")["argv"]
+        self.assertNotIn("--ephemeral", first_argv)
+        session = self.snapshot(first, wait=3, after_progress=0)["session_id"]
+        in_use = self.tool("start_codex", expect_error=True, workdir=str(self.repo),
+                           task="reuse-live", session_id=session)
+        self.assertIn(first, str(in_use))
+        self.assertEqual(self.finish(first, "launch")["session_id"], session)
+        resume = self.start("resume-first", session_id=session)
+        resume_argv = self.mock_invocation("resume-first")["argv"]
+        self.assertEqual(resume_argv[resume_argv.index("exec") + 1], "resume")
+        self.assertIn(session, resume_argv)
+        elsewhere = self.root / "another-project"
+        elsewhere.mkdir()
+        conflict = self.tool("start_codex", expect_error=True, workdir=str(elsewhere),
+                             task="resume-in-use", session_id=session, allow_concurrent=True)
+        self.assertIn(resume, str(conflict))
+        self.assertEqual(self.finish(resume, "resume-first")["session_id"], session)
+        last = self.start("resume-again", session_id=session)
+        self.assertEqual(self.finish(last, "resume-again")["session_id"], session)
+
+    def test_parallel_reads_and_server_responsiveness(self):
+        job = self.start("read-first")
+        other = self.start("read-second")
+        self.assertNotEqual(job, other)
+        self.mock_invocation("read-first")
+        self.mock_invocation("read-second")
+        polls = {self.send("tools/call", {
+            "name": "get_codex_result", "arguments": {"job_id": job, "wait_seconds": 25},
+        }) for _ in range(20)}
+        batches = {self.send("tools/call", {
+            "name": "wait_codex_jobs", "arguments": {"job_ids": [other, job]},
+        }) for _ in range(20)}
+        started = time.monotonic()
+        ping = self.send("ping")
+        listing = self.send("tools/list")
+        jobs = self.send("tools/call", {"name": "list_codex_jobs", "arguments": {}})
+        responses = {}
+        for _ in range(3):
+            reply = self.receive(timeout=max(0, started + 1 - time.monotonic()))
+            responses[reply["id"]] = reply["result"]
+        self.assertLess(time.monotonic() - started, 1)
+        self.assertEqual(responses[ping], {})
+        self.assertEqual(len(responses[listing]["tools"]), 5)
+        self.assertEqual(len(json.loads(responses[jobs]["content"][0]["text"])["jobs"]), 2)
+        (self.root / "read-first.finish").touch()
+        for _ in range(len(polls) + len(batches)):
+            reply = self.receive()
+            result = self.tool_data(reply)
+            if reply["id"] in batches:
+                batches.remove(reply["id"])
+                self.assertEqual(result["finished_job_ids"], [job])
+            else:
+                polls.remove(reply["id"])
+                self.assertEqual(result["status"], "completed")
+
+    def test_direct_apply_conflict_and_parallel_options(self):
+        first = self.start("direct", mode="apply")
+        failed = self.tool("start_codex", expect_error=True, workdir=str(self.repo) + os.sep + ".",
+                           task="blocked", mode="apply")
+        self.assertIn(first, str(failed))
+        self.assertIn("worktree", failed["error"])
+        self.assertIn("allow_concurrent", failed["error"])
+        isolated = self.start("isolated", mode="apply", worktree=True)
+        forced = self.start("concurrent", mode="apply", allow_concurrent=True)
+        self.assertIn("--worktree", self.mock_invocation("isolated")["argv"])
+        self.assertEqual(Path(self.mock_invocation("concurrent")["cwd"]), self.repo)
+        for job, task in [(first, "direct"), (isolated, "isolated"), (forced, "concurrent")]:
+            self.finish(job, task)
+
+    def test_eof_stops_live_codex(self):
+        self.start("shutdown")
+        self.mock_invocation("shutdown")
+        self.server.stdin.close()
+        self.assertEqual(self.server.wait(timeout=6), 0)
+        with (self.root / "shutdown.lock").open("r+b") as handle:
+            lock_file(handle)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX deleted working directory")
+    def test_server_launch_from_replaced_plugin_directory(self):
+        self.request("ping")
+        self.repo.rmdir()
+        self.repo.mkdir()
+        job = self.start("new-cwd")
+        self.assertEqual(self.mock_invocation("new-cwd")["cwd"], str(self.repo))
+        self.finish(job, "new-cwd")
+
+    def test_write_scope_validation_and_normalization(self):
+        extra = self.root / "extra"
+        extra.mkdir()
+        args = {"task": "scope", "workdir": str(self.repo), "mode": "apply"}
+        for changes in ({"mode": "read", "write_scope": ["."]}, {"write_scope": []},
+                        {"write_scope": ["../project-sibling/new"]}, {"write_scope": ["../extra/file"]}):
+            failure = self.tool("start_codex", expect_error=True, **{**args, **changes})
+            self.assertIn("write_scope", failure["error"])
+        job = self.start("valid", mode="apply", add_dirs=[str(extra)],
+                         write_scope=["new/file", "./new/file", "../extra/future"])
+        result = self.finish(job, "valid")
+        self.assertNotIn("scope_violations", result)
+        first = json.loads((self.root / "state" / (job + ".jsonl")).read_text().splitlines()[0])
+        self.assertEqual(first["write_scope"], [str(self.repo / "new/file"), str(extra / "future")])
+
+    def test_concurrent_scopes_and_prefix_boundaries(self):
+        args = {"mode": "apply", "allow_concurrent": True}
+        peer = self.start("peer", write_scope=["src/a", "one.txt"], **args)
+        for scope in (["one.txt"], ["src"], ["src/a/deeper"], None):
+            kwargs = {"write_scope": scope} if scope else {}
+            failure = self.tool("start_codex", expect_error=True, workdir=str(self.repo),
+                                task="conflict", **kwargs, **args)
+            self.assertIn(peer, failure["error"])
+            self.assertIn("write_scope", failure["error"])
+            if scope:
+                self.assertIn(str(self.repo / scope[0]), failure["error"])
+        other = self.start("different", write_scope=["src/ab"], **args)
+        for job, task in ((other, "different"), (peer, "peer")):
+            self.assertIs(self.finish(job, task)["files_changed_shared_workdir"], True)
+        unscoped = self.start("unscoped", mode="apply")
+        failure = self.tool("start_codex", expect_error=True, workdir=str(self.repo),
+                            task="partial", write_scope=["new"], **args)
+        self.assertIn(unscoped, failure["error"])
+        self.assertNotIn("files_changed_shared_workdir", self.finish(unscoped, "unscoped"))
+
+    def test_scope_audit_for_shell_writes(self):
+        for task, edits in (("inside", ["src/a/file"]), ("outside", ["src/a/file", "src/ab/file"])):
+            (self.root / (task + ".writes")).write_text(json.dumps(edits))
+            job = self.start(task, mode="apply", write_scope=["src/a"])
+            result = self.finish(job, task)
+            self.assertCountEqual(result["files_changed"], [str(self.repo / p) for p in edits])
+            if task == "inside":
+                self.assertNotIn("scope_violations", result)
+            else:
+                self.assertEqual(result["scope_violations"], [str(self.repo / "src/ab/file")])
+
+    def test_git_concurrency_advisory(self):
+        make_repo(self.repo)
+        launch = self.tool("start_codex", workdir=str(self.repo), task="heads-up", mode="apply",
+                           allow_concurrent=True, write_scope=["new"])
+        self.assertEqual(launch["warning"], "Git repository detected; prefer worktree:true for isolated parallel writes.")
+        self.finish(launch["job_id"], "heads-up")
+
+    def test_finished_ledger_survives_restart(self):
+        make_repo(self.repo)
+        preview = "x" * 120
+        task = preview + " private prompt text\npersisted"
+        (self.root / "persisted.writes").write_text('["src/allowed", "outside"]')
+        job = self.start(task, mode="apply", write_scope=["src"], worktree=True)
+        final = self.finish(job, "persisted")
+        tree = self.root / "managed tree"
+        self.assertEqual(final["worktree_path"], str(tree))
+        self.assertEqual(final["scope_violations"], [str(tree / "outside")])
+        self.assertCountEqual(final["files_changed"], [str(tree / p) for p in ("src/allowed", "outside")])
+        record = self.root / "state" / (job + ".jsonl")
+        if os.name == "posix":
+            self.assertEqual(record.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(record.parent.stat().st_mode & 0o777, 0o700)
+        contents = record.read_text()
+        self.assertNotIn("private prompt text", contents)
+        started, session, finished = map(json.loads, contents.splitlines())
+        self.assertEqual([r["event"] for r in (started, session, finished)], ["started", "session", "finished"])
+        self.assertEqual(started["task_preview"], preview)
+        self.assertEqual(session["session_id"], final["session_id"])
+        self.restart_server()
+        self.assertEqual(self.snapshot(job, wait=55), final)
+        self.assertEqual(self.tool("wait_codex_jobs", job_ids=[job])["jobs"], [final])
+        rows = self.tool("list_codex_jobs", status="finished", workdir=str(self.repo))["jobs"]
+        self.assertEqual([(r["job_id"], r["session_id"], r["task_preview"]) for r in rows],
+                         [(job, final["session_id"], preview)])
+        self.assertEqual(self.tool("list_codex_jobs", status="running")["jobs"], [])
+        self.assertEqual(self.tool("cancel_codex", job_id=job), {**final, "already_finished": True})
+
+    def write_stored(self, job, pid):
+        record = self.root / "state" / (job + ".jsonl")
+        started = {"event": "started", "job_id": job, "pid": pid, "workdir": str(self.repo),
+                   "worktree": False, "selection": {"mode": "read"}, "task_preview": "preview"}
+        record.write_text(json.dumps(started) + '\n{"event":"session","session_id":"saved"}\n')
+        return record
+
+    def test_interrupted_record_and_unsafe_ids(self):
+        self.request("ping")
+        child = subprocess.Popen([sys.executable, "-c", "pass"])
+        child.wait()
+        record = self.write_stored("crashed-job", child.pid)
+        with record.open("ab") as stream:
+            stream.write(b'{"event":"finished","res')
+        self.restart_server()
+        result = self.tool("get_codex_result", job_id="crashed-job", expect_error=True)
+        self.assertEqual(result["status"], "interrupted")
+        self.assertEqual(result["error"], "Previous MCP server exited before this job finished.")
+        self.assertEqual((result["session_id"], result["task_preview"], result["workdir"]),
+                         ("saved", "preview", str(self.repo)))
+        self.assertIs(self.tool("cancel_codex", job_id="crashed-job")["already_finished"], True)
+        self.write_stored("escape", child.pid).rename(self.root / "escape.jsonl")
+        for name in ("../escape", "..", "a/../crashed-job", r"..\escape"):
+            self.assertEqual(self.tool("get_codex_result", job_id=name, expect_error=True)["error"],
+                             f"Unknown job: {name}")
+
+    def test_external_job_can_be_polled_but_only_owner_can_cancel(self):
+        self.request("ping")
+        record = self.write_stored("external", os.getpid())
+        self.assertEqual(self.snapshot("external", wait=1)["status"], "running")
+        error = self.tool("cancel_codex", expect_error=True, job_id="external")
+        self.assertIn("another active MCP server", error["error"])
+        pending = self.send("tools/call", {"name": "wait_codex_jobs", "arguments": {
+            "job_ids": ["external"], "wait_seconds": 55}})
+        self.request("ping")
+        with record.open("a") as stream:
+            stream.write('{"event":"finished","result":{"status":"completed"},"elapsed_seconds":7}\n')
+        reply = self.receive(timeout=3)
+        self.assertEqual(reply["id"], pending)
+        job = self.tool_data(reply)["jobs"][0]
+        self.assertEqual((job["status"], job["elapsed_seconds"], job["session_id"]), ("completed", 7, "saved"))
+
+    def test_ledger_directory_default_fallback_and_precedence(self):
+        cache, legacy, primary = (self.root / name for name in ("cache", "legacy", "primary"))
+        self.env["XDG_CACHE_HOME"] = str(cache)
+        self.env.pop("AGY_CODEX_STATE_DIR")
+        for current, old, expected in ((None, None, cache / "agy-codex/jobs"),
+                                       (None, str(legacy), legacy), ("  ", str(legacy), legacy),
+                                       (str(primary), str(legacy), primary)):
+            with self.subTest(current=current, old=old):
+                if current is not None:
+                    self.env["AGY_CODEX_STATE_DIR"] = current
+                if old is not None:
+                    self.env["CODEX_EXECUTOR_STATE_DIR"] = old
+                self.restart_server()
+                job = self.start("location")
+                self.finish(job, "location")
+                self.assertTrue((expected / (job + ".jsonl")).is_file())
+
+    def test_disabled_and_unwritable_ledger(self):
+        self.env["AGY_CODEX_STATE_DIR"] = "OfF"
+        self.restart_server()
+        self.finish(self.start("disabled"), "disabled")
+        self.assertEqual(list((self.root / "state").iterdir()), [])
+        blocker = self.root / "regular-file"
+        blocker.touch()
+        self.env["AGY_CODEX_STATE_DIR"] = str(blocker / "jobs")
+        self.restart_server()
+        self.finish(self.start("memory"), "memory")
+        self.stderr.seek(0)
+        self.assertEqual(self.stderr.read().count(b"job ledger unavailable"), 1)
+
+    def test_prune_keeps_latest_hundred_finished_and_running_records(self):
+        self.request("ping")
+        self.write_stored("active", os.getpid())
+        for index in range(102):
+            record = self.write_stored(f"history-{index}", os.getpid())
+            with record.open("a") as stream:
+                stream.write('{"event":"finished","result":{"status":"completed"}}\n')
+            os.utime(record, (index + 1, index + 1))
+        self.restart_server()
+        rows = self.tool("list_codex_jobs")["jobs"]
+        self.assertCountEqual([r["job_id"] for r in rows], ["active"] + [f"history-{i}" for i in range(2, 102)])
+
+    @unittest.skipUnless(os.name == "posix", "POSIX signal handling")
+    def test_sigterm_stops_live_codex(self):
+        self.start("terminated")
+        self.mock_invocation("terminated")
+        self.server.terminate()
+        self.server.wait(timeout=6)
+        with (self.root / "terminated.lock").open("r+b") as handle:
+            lock_file(handle)
+
+
+if __name__ == "__main__":
+    if sys.argv[1:2] == ["--mock-codex"]:
+        mock_codex(sys.argv[2:])
+    else:
+        unittest.main()

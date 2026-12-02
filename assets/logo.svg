@@ -1,0 +1,59 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 128 128" role="img" aria-labelledby="title">
+  <title id="title">AGY Codex · 白瓷笑脸</title>
+  <defs>
+    <linearGradient id="porcelain-edge" x1="28" y1="4" x2="96" y2="126" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#fffaf6"/>
+      <stop offset=".42" stop-color="#f3ebe7"/>
+      <stop offset="1" stop-color="#c8b8ad"/>
+    </linearGradient>
+    <radialGradient id="porcelain-face" cx="39%" cy="28%" r="80%" fx="35%" fy="22%">
+      <stop stop-color="#f7f1ee"/>
+      <stop offset=".68" stop-color="#eee6e2"/>
+      <stop offset="1" stop-color="#e3dad5"/>
+    </radialGradient>
+    <linearGradient id="enamel" x1="23" y1="60" x2="101" y2="60" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#ed8857"/>
+      <stop offset=".24" stop-color="#f8a553"/>
+      <stop offset=".49" stop-color="#ffd36a"/>
+      <stop offset=".63" stop-color="#f7d775"/>
+      <stop offset=".82" stop-color="#a9d8b9"/>
+      <stop offset="1" stop-color="#66c4d0"/>
+    </linearGradient>
+    <linearGradient id="enamel-shade" x1="52" y1="24" x2="60" y2="88" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#fff5b6" stop-opacity=".42"/>
+      <stop offset=".3" stop-color="#fff1c3" stop-opacity="0"/>
+      <stop offset=".75" stop-color="#681f20" stop-opacity="0"/>
+      <stop offset="1" stop-color="#663529" stop-opacity=".24"/>
+    </linearGradient>
+    <linearGradient id="glaze-highlight" x1="36" y1="50" x2="81" y2="35" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#fff3cf" stop-opacity="0"/>
+      <stop offset=".48" stop-color="#fff4ce" stop-opacity=".9"/>
+      <stop offset="1" stop-color="#fff9d9" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="terminal-ink" x1="54" y1="58" x2="58" y2="87" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#17204f"/>
+      <stop offset=".43" stop-color="#283477"/>
+      <stop offset="1" stop-color="#212b66"/>
+    </linearGradient>
+    <filter id="enamel-shadow" x="-20%" y="-20%" width="140%" height="155%" color-interpolation-filters="sRGB">
+      <feGaussianBlur stdDeviation="1.8"/>
+    </filter>
+    <path id="tile" d="M37 7.5h51.5c20.9 0 31.5 11.3 31.5 32v48.3c0 21.4-11.6 33.1-32.7 33.1H37.1C16.3 120.9 5.4 109.2 5.4 88.2V39.7C5.4 19 16.7 7.5 37 7.5Z"/>
+    <path id="arch" d="M22.5 79.8c.7-16.5 5.1-30.5 13.3-41.2 7.5-9.6 17.9-14.4 27.5-14.4 22.6 0 36.8 22.1 38.4 52.3.4 6.6-1.8 10.7-5.7 10.7-4.5 0-5.7-4.4-5.9-9-1.2-24.5-12-40.4-27.1-40.4-15.6 0-28 18.1-30.1 42.4-.3 3.6-2.2 6.2-5.5 6.2-3.5 0-5.2-2.6-4.9-6.6Z"/>
+    <path id="wink" d="M46.6 63c4.1 3 8.4 6 11.8 8.5-4 3-8 6.4-11.9 9.9"/>
+    <path id="smile" d="M63.5 81.4q8.8 3.9 16.4-.5"/>
+  </defs>
+  <use href="#tile" fill="url(#porcelain-face)" stroke="url(#porcelain-edge)" stroke-width="1.15"/>
+  <use href="#arch" fill="#715347" opacity=".35" transform="translate(.1 1.8)" filter="url(#enamel-shadow)"/>
+  <use href="#arch" fill="url(#enamel)"/>
+  <use href="#arch" fill="url(#enamel-shade)"/>
+  <path d="M33.5 50.5C41 37.6 51.3 29.2 64.4 28.7c7-.3 12.6 2.2 18.1 7.6" fill="none" stroke="url(#glaze-highlight)" stroke-width="1.02" stroke-linecap="round"/>
+  <g fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <use href="#wink" stroke="#fff8f3" stroke-width="6.4" transform="translate(0 .65)"/>
+    <use href="#smile" stroke="#fff8f3" stroke-width="5.4" transform="translate(0 .65)"/>
+    <use href="#wink" stroke="#887971" stroke-width="6.4" opacity=".52" transform="translate(0 -.38)"/>
+    <use href="#smile" stroke="#887971" stroke-width="5.4" opacity=".52" transform="translate(0 -.38)"/>
+    <use href="#wink" stroke="url(#terminal-ink)" stroke-width="5.9"/>
+    <use href="#smile" stroke="url(#terminal-ink)" stroke-width="4.9"/>
+  </g>
+</svg>
