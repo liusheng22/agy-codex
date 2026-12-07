@@ -5,6 +5,7 @@ English | [简体中文](README.zh-CN.md)
 <!-- mcp-name: io.github.liusheng22/agy-codex -->
 
 [![M8ven Score](https://m8ven.ai/badge/mcp/liusheng22/agy-codex-c698u2)](https://m8ven.ai/mcp/liusheng22/agy-codex-c698u2?s=readme)
+[![liusheng22/agy-codex MCP server](https://glama.ai/mcp/servers/liusheng22/agy-codex/badges/score.svg)](https://glama.ai/mcp/servers/liusheng22/agy-codex)
 
 > Codex is getting dumb but the quota is huge. Antigravity is great but the quota is never enough. Why choose? Run both.
 
