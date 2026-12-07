@@ -1,5 +1,11 @@
 # Changelog
 
+## v2.4.1
+
+- Bundled `agents/codex-orchestrator.md`: a `codex-orchestrator` agent that plans in Antigravity and hands implementation or review to Codex. It appears in `agy agents` after install and works with `agy --agent codex-orchestrator`. This packages the existing example; no tool or protocol changes.
+- Marketplace metadata: added `$schema`, shortened the description to 154 characters, and scaled the bundled logo to 128×128.
+- README and agent copy use Antigravity for the product and reserve Gemini for the model layer.
+
 ## v2.4.0
 
 - The wait window is configurable from a user config file at `~/.config/agy-codex/config.json` (`max_wait_seconds`), outside the plugin directory so upgrades preserve it. The config file takes precedence; `AGY_CODEX_MAX_WAIT` applies when the file has no value. `doctor.py` reports the effective value and its source, `initialize` returns `max_wait_seconds`, and over-limit errors explain how to change the setting.

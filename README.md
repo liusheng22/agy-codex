@@ -80,6 +80,8 @@ For another skill-enabled platform, put the same bundle in its skill directory. 
 
 Restart or reload the client after changing its configuration. Optional examples cover project-wide handoff rules, a reusable agy agent and a conversation-resume hook. [Project rule](examples/agy-project-rule.md) (Chinese) · [agy setup](examples/agy-cli-setup.md) (Chinese)
 
+The plugin also ships a `codex-orchestrator` agent: after installation it appears in `agy agents`, and `agy --agent codex-orchestrator` keeps planning in Antigravity while Codex executes. For manual installs, use `examples/agy/codex-orchestrator.md` instead.
+
 ### Claude Code
 
 From the project you want to work on, register the standalone server with local project scope. Replace the script path with the absolute path to your installed copy.

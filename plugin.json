@@ -1,9 +1,10 @@
 {
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "agy-codex",
   "displayName": "AGY Codex",
   "logo": "assets/logo.svg",
-  "version": "2.4.0",
-  "description": "Antigravity plugin that splits work between Gemini and your local Codex CLI: plan and accept in agy, hand implementation and read-only review to Codex using Codex's quota — jobs, worktrees and audits included.",
+  "version": "2.4.1",
+  "description": "Antigravity plugin: plan and accept in agy, hand implementation and review to your local Codex CLI on Codex's own quota. Jobs, worktrees, audits included.",
   "author": {"name": "liusheng22", "url": "https://github.com/liusheng22"},
   "homepage": "https://github.com/liusheng22/agy-codex",
   "repository": "https://github.com/liusheng22/agy-codex",

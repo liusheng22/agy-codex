@@ -80,6 +80,8 @@ agy mcp list
 
 修改配置后重启客户端或重新加载配置。示例提供项目级交接规则、可复用的 agy Agent 和恢复对话时使用的 Hook。[项目规则](examples/agy-project-rule.md) · [agy 配置指南](examples/agy-cli-setup.md)
 
+插件还附带 `codex-orchestrator` Agent：安装后在 `agy agents` 里可见，运行 `agy --agent codex-orchestrator` 即可让规划留在 Antigravity、执行交给 Codex。手工安装时也可以使用 `examples/agy/codex-orchestrator.md`。
+
 ### Claude Code
 
 在需要操作的项目目录下，用本地项目作用域注册独立服务。将脚本路径换成实际安装位置的绝对路径。

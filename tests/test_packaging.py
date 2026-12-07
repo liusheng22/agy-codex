@@ -58,6 +58,15 @@ class PackagingTests(unittest.TestCase):
         self.assertEqual(json.loads(result.stdout)["result"]["serverInfo"],
                          {"name": manifest["name"], "version": manifest["version"]})
 
+    def test_bundled_orchestrator_agent(self):
+        agent = ROOT / "agents" / "codex-orchestrator.md"
+        text = agent.read_text(encoding="utf-8")
+        self.assertTrue(text.startswith("---\n"))
+        front = text.split("---", 2)[1]
+        self.assertIn("name: codex-orchestrator", front)
+        self.assertIn("skills:", front)
+        self.assertIn("skills/agy-codex", front)
+
     def test_plugin_skill_matches_standalone_copy(self):
         skill = ROOT / "SKILL.md"
         native = ROOT / "skills/agy-codex/SKILL.md"
