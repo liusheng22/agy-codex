@@ -16,10 +16,16 @@ from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from pathlib import Path
 
-from execute import (APPLY_SANDBOX, DEFAULT_EFFORT, DEFAULT_MODEL, DEFAULT_PROFILE, EFFORTS,
-                     SANDBOX, config_path, env_value, git_head, git_root, resolve_max_wait)
-from ledger import Ledger, StoredJob, utc_now
-from version import VERSION
+try:  # Installed as the agy_codex package
+    from .execute import (APPLY_SANDBOX, DEFAULT_EFFORT, DEFAULT_MODEL, DEFAULT_PROFILE, EFFORTS,
+                          SANDBOX, config_path, env_value, git_head, git_root, resolve_max_wait)
+    from .ledger import Ledger, StoredJob, utc_now
+    from .version import VERSION
+except ImportError:  # Executed directly as scripts/server.py
+    from execute import (APPLY_SANDBOX, DEFAULT_EFFORT, DEFAULT_MODEL, DEFAULT_PROFILE, EFFORTS,
+                         SANDBOX, config_path, env_value, git_head, git_root, resolve_max_wait)
+    from ledger import Ledger, StoredJob, utc_now
+    from version import VERSION
 
 
 MAX_WAIT_SECONDS, MAX_WAIT_SOURCE = resolve_max_wait()

@@ -11,7 +11,10 @@ import subprocess
 import sys
 from pathlib import Path
 
-from execute import APPLY_SANDBOX, config_path, env_value, resolve_max_wait
+try:  # Installed as the agy_codex package
+    from .execute import APPLY_SANDBOX, config_path, env_value, resolve_max_wait
+except ImportError:  # Executed directly as scripts/doctor.py
+    from execute import APPLY_SANDBOX, config_path, env_value, resolve_max_wait
 
 
 def probe(*command):

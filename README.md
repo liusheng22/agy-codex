@@ -2,6 +2,8 @@ English | [简体中文](README.zh-CN.md)
 
 # AGY Codex
 
+<!-- mcp-name: io.github.liusheng22/agy-codex -->
+
 > Codex is getting dumb but the quota is huge. Antigravity is great but the quota is never enough. Why choose? Run both.
 
 Once installed, you just ask in Antigravity as usual. The actual work is handed to Codex automatically: Codex burns its own quota, Antigravity keeps the asking and the acceptance, and both get the job done with Antigravity's quota lasting a lot longer.
@@ -81,6 +83,22 @@ For another skill-enabled platform, put the same bundle in its skill directory. 
 Restart or reload the client after changing its configuration. Optional examples cover project-wide handoff rules, a reusable agy agent and a conversation-resume hook. [Project rule](examples/agy-project-rule.md) (Chinese) · [agy setup](examples/agy-cli-setup.md) (Chinese)
 
 The plugin also ships a `codex-orchestrator` agent: after installation it appears in `agy agents`, and `agy --agent codex-orchestrator` keeps planning in Antigravity while Codex executes. For manual installs, use `examples/agy/codex-orchestrator.md` instead.
+
+### Option C — PyPI package (any MCP client)
+
+Install the stdio server as a Python package (Python 3.9+). The plugin and standalone installs above keep using their bundled `scripts/` copy; this option is for other MCP clients or for running without cloning the repository.
+
+```sh
+pip install agy-codex
+# or run without installing:
+uvx agy-codex-mcp
+```
+
+Point the client at the `agy-codex-mcp` command:
+
+```json
+{"mcpServers": {"agy-codex": {"command": "agy-codex-mcp"}}}
+```
 
 ### Claude Code
 

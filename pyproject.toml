@@ -1,0 +1,35 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "agy-codex"
+dynamic = ["version"]
+description = "Hand implementation and read-only review from Antigravity to the local Codex CLI over MCP."
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "MIT" }
+authors = [{ name = "liusheng22" }]
+keywords = ["antigravity", "agy", "gemini", "codex", "mcp", "orchestrator"]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.9",
+]
+
+[project.urls]
+Homepage = "https://github.com/liusheng22/agy-codex"
+Repository = "https://github.com/liusheng22/agy-codex"
+
+[project.scripts]
+agy-codex-mcp = "agy_codex.server:main"
+
+[tool.setuptools]
+packages = ["agy_codex"]
+package-dir = { "agy_codex" = "scripts" }
+license-files = ["LICENSE"]
+
+[tool.setuptools.dynamic]
+version = { attr = "agy_codex.version.VERSION" }

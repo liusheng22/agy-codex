@@ -169,6 +169,20 @@ else:
         self.assertEqual(limits["max_wait_seconds"], 80)
         self.assertEqual(limits["source"], "AGY_CODEX_MAX_WAIT")
 
+    def test_pypi_and_registry_metadata(self):
+        manifest = json.loads((ROOT / "plugin.json").read_text(encoding="utf-8"))
+        version = manifest["version"]
+        server = json.loads((ROOT / "server.json").read_text(encoding="utf-8"))
+        self.assertEqual(server["name"], "io.github.liusheng22/agy-codex")
+        self.assertEqual(server["version"], version)
+        self.assertEqual(server["packages"][0]["identifier"], "agy-codex")
+        self.assertEqual(server["packages"][0]["version"], version)
+        self.assertIn(f"<!-- mcp-name: {server['name']} -->",
+                      (ROOT / "README.md").read_text(encoding="utf-8"))
+        pyproject = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
+        self.assertIn('name = "agy-codex"', pyproject)
+        self.assertIn('agy-codex-mcp = "agy_codex.server:main"', pyproject)
+
     def test_missing_codex_exits_one_with_json(self):
         report = self.run_doctor(1)
         self.assertFalse(report["checks"]["codex"]["path"])

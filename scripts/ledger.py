@@ -7,7 +7,10 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
-from execute import env_value
+try:  # Installed as the agy_codex package
+    from .execute import env_value
+except ImportError:  # Executed directly as scripts/ledger.py
+    from execute import env_value
 
 
 def utc_now():

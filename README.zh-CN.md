@@ -82,6 +82,22 @@ agy mcp list
 
 插件还附带 `codex-orchestrator` Agent：安装后在 `agy agents` 里可见，运行 `agy --agent codex-orchestrator` 即可让规划留在 Antigravity、执行交给 Codex。手工安装时也可以使用 `examples/agy/codex-orchestrator.md`。
 
+### 方案 C — PyPI 包（通用 MCP 客户端）
+
+把 stdio 服务作为 Python 包安装（Python 3.9+）。方案 A/B 仍然使用自带的 `scripts/` 副本；这一方案适合其他 MCP 客户端，或不想克隆仓库的场合。
+
+```sh
+pip install agy-codex
+# 或免安装直接运行：
+uvx agy-codex-mcp
+```
+
+客户端配置指向 `agy-codex-mcp` 命令：
+
+```json
+{"mcpServers": {"agy-codex": {"command": "agy-codex-mcp"}}}
+```
+
 ### Claude Code
 
 在需要操作的项目目录下，用本地项目作用域注册独立服务。将脚本路径换成实际安装位置的绝对路径。

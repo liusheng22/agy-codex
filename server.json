@@ -1,0 +1,21 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.liusheng22/agy-codex",
+  "title": "AGY Codex",
+  "description": "Hand implementation and read-only review from Antigravity to the local Codex CLI.",
+  "repository": {
+    "url": "https://github.com/liusheng22/agy-codex",
+    "source": "github"
+  },
+  "version": "2.5.0",
+  "packages": [
+    {
+      "registryType": "pypi",
+      "identifier": "agy-codex",
+      "version": "2.5.0",
+      "transport": {
+        "type": "stdio"
+      }
+    }
+  ]
+}

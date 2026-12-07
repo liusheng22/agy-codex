@@ -1,5 +1,12 @@
 # Changelog
 
+## v2.5.0
+
+- Published to PyPI as `agy-codex`, with the `agy-codex-mcp` console command. `pip install agy-codex` or `uvx agy-codex-mcp` runs the stdio server without cloning the repository; the native plugin install keeps using the bundled `scripts/` copy.
+- Added `server.json` and the README `mcp-name` ownership marker for the Official MCP Registry.
+- Added `.github/workflows/publish-mcp.yml`: version tags publish the registry entry with GitHub OIDC, without a device code or long-lived token.
+- Package modules now import relatively when installed, with the direct `scripts/*.py` execution path unchanged.
+
 ## v2.4.1
 
 - Bundled `agents/codex-orchestrator.md`: a `codex-orchestrator` agent that plans in Antigravity and hands implementation or review to Codex. It appears in `agy agents` after install and works with `agy --agent codex-orchestrator`. This packages the existing example; no tool or protocol changes.
