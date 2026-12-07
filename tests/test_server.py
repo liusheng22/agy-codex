@@ -3,6 +3,7 @@
 import json
 import os
 import queue
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -98,6 +99,7 @@ class ServerTest(unittest.TestCase):
             MOCK_CODEX_STATE=str(self.root), MOCK_CODEX_SCRIPT=str(THIS_FILE),
             MOCK_CODEX_PYTHON=sys.executable, AGY_CODEX_BIN=str(launcher),
             AGY_CODEX_STATE_DIR=str(self.root / "state"),
+            XDG_CONFIG_HOME=str(self.root / "config"),
             GIT_CEILING_DIRECTORIES=str(self.root),
             TMPDIR=str(self.root), TMP=str(self.root), TEMP=str(self.root),
             PYTHONUTF8="1",
@@ -107,9 +109,9 @@ class ServerTest(unittest.TestCase):
         self.start_server()
         self.addCleanup(self.stop_server)
 
-    def start_server(self):
+    def start_server(self, command=None):
         self.server = subprocess.Popen(
-            [sys.executable, str(SERVER)], cwd=self.repo, env=self.env, stdin=subprocess.PIPE,
+            command or [sys.executable, str(SERVER)], cwd=self.repo, env=self.env, stdin=subprocess.PIPE,
             stdout=subprocess.PIPE, stderr=self.stderr, encoding="utf-8", bufsize=1,
         )
         self.inbox = queue.Queue()
@@ -124,10 +126,10 @@ class ServerTest(unittest.TestCase):
         self.reader = threading.Thread(target=read_responses, daemon=True)
         self.reader.start()
 
-    def restart_server(self):
+    def restart_server(self, command=None):
         self.stop_server()
         (self.root / "finish-all").unlink()
-        self.start_server()
+        self.start_server(command)
 
     def stop_server(self):
         (self.root / "finish-all").touch()
@@ -209,7 +211,9 @@ class ServerTest(unittest.TestCase):
 
     def test_handshake_and_tool_catalog(self):
         result = self.request("initialize", {"protocolVersion": "2025-03-26"})["result"]
-        self.assertEqual(result["serverInfo"], {"name": "agy-codex", "version": "2.3.0"})
+        manifest = json.loads((SERVER.parents[1] / "plugin.json").read_text(encoding="utf-8"))
+        self.assertEqual(result["serverInfo"], {"name": "agy-codex", "version": manifest["version"]})
+        self.assertEqual(result["max_wait_seconds"], 55)
         self.assertEqual(result["protocolVersion"], "2025-03-26")
         self.assertIn("tools", result["capabilities"])
         self.assertEqual(self.request("ping")["result"], {})
@@ -231,6 +235,28 @@ class ServerTest(unittest.TestCase):
                 self.assertEqual(tool["inputSchema"]["required"], ["job_ids"])
                 self.assertEqual(props["job_ids"]["minItems"], 1)
                 self.assertIs(props["wait_all"]["default"], False)
+
+    def test_wait_window_from_user_config_and_env(self):
+        config = self.root / "config" / "agy-codex" / "config.json"
+        config.parent.mkdir(parents=True)
+        config.write_text('{"max_wait_seconds": 100}', encoding="utf-8")
+        self.restart_server()
+        result = self.request("initialize", {"protocolVersion": "2025-03-26"})["result"]
+        self.assertEqual(result["max_wait_seconds"], 100)
+        tools = {tool["name"]: tool for tool in self.request("tools/list")["result"]["tools"]}
+        wait = tools["get_codex_result"]["inputSchema"]["properties"]["wait_seconds"]
+        self.assertEqual(wait["maximum"], 100)
+        data = self.tool("get_codex_result", expect_error=True, job_id="missing", wait_seconds=101)
+        self.assertIn("max_wait_seconds", data["error"])
+        self.assertIn("restart", data["error"])
+        self.env["AGY_CODEX_MAX_WAIT"] = "70"
+        self.restart_server()
+        result = self.request("initialize", {"protocolVersion": "2025-03-26"})["result"]
+        self.assertEqual(result["max_wait_seconds"], 100)
+        config.unlink()
+        self.restart_server()
+        result = self.request("initialize", {"protocolVersion": "2025-03-26"})["result"]
+        self.assertEqual(result["max_wait_seconds"], 70)
 
     def test_operator_sandbox_in_responses_and_ledger(self):
         self.env["AGY_CODEX_APPLY_SANDBOX"] = "danger-full-access"
@@ -505,6 +531,31 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(group["running_job_ids"], [])
         self.assertEqual([j["status"] for j in group["jobs"]], ["cancelled", "completed", "failed"])
 
+    def test_launcher_ignores_bad_lines_and_requires_a_valid_result(self):
+        scripts = self.root / "scripts"
+        shutil.copytree(SERVER.parent, scripts)
+        launcher = scripts / "execute.py"
+        imports, _ = launcher.read_text(encoding="utf-8").rsplit('if __name__ == "__main__":', 1)
+        launcher.write_text(imports + '''if __name__ == "__main__":
+    task = sys.stdin.read()
+    print("launcher diagnostic")
+    print('{"progress":{"message":"step"}}')
+    print('{"status":["completed"]}')
+    print('{"status":"running"}')
+    print('{"status":"completed","summary":null}')
+    if task == "valid":
+        print('{"status":"completed","summary":"finished"}')
+    print('{"status":')
+''', encoding="utf-8")
+        self.restart_server([sys.executable, str(scripts / "server.py")])
+        good = self.start("valid")
+        result = self.snapshot(good, wait=5, include_progress=True)
+        self.assertEqual((result["status"], result["summary"]), ("completed", "finished"))
+        self.assertEqual([row["message"] for row in result["progress_events"]], ["step"])
+        bad = self.start("missing-final")
+        result = self.tool("get_codex_result", job_id=bad, wait_seconds=5, expect_error=True)
+        self.assertEqual((result["status"], result["error"]), ("failed", "Launcher returned no result."))
+
     def test_incremental_progress_history_and_files(self):
         job = self.start("progress")
         snapshot = self.snapshot(job, wait=3, after_progress=0)
@@ -724,6 +775,63 @@ class ServerTest(unittest.TestCase):
                          [(job, final["session_id"], preview)])
         self.assertEqual(self.tool("list_codex_jobs", status="running")["jobs"], [])
         self.assertEqual(self.tool("cancel_codex", job_id=job), {**final, "already_finished": True})
+
+    def server_command_with_job_ids(self, ids, program="server.main()"):
+        bootstrap = '''import json
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+sys.path.insert(0, sys.argv[1])
+import server
+ids = iter(sys.argv[2:])
+server.uuid = SimpleNamespace(uuid4=lambda: SimpleNamespace(hex=next(ids)))
+'''
+        return [sys.executable, "-c", bootstrap + program, str(SERVER.parent), *ids]
+
+    def test_job_id_collision_in_memory(self):
+        self.env["AGY_CODEX_STATE_DIR"] = "off"
+        first, second = "111111111111", "222222222222"
+        self.restart_server(self.server_command_with_job_ids([first, first, second]))
+        self.assertEqual(self.start("first"), first)
+        self.assertEqual(self.start("second"), second)
+        self.assertEqual(self.finish(first, "first")["summary"], "first")
+        self.assertEqual(self.finish(second, "second")["summary"], "second")
+
+    def test_job_id_collision_across_servers_sharing_a_ledger(self):
+        first, second = "111111111111", "222222222222"
+        self.restart_server(self.server_command_with_job_ids([first]))
+        self.assertEqual(self.start("first"), first)
+        primary = self.root / "state" / (first + ".jsonl")
+        (self.root / "second.finish").touch()
+        command = self.server_command_with_job_ids([first, second], '''
+launch = server.start_codex(str(Path.cwd()), "second")
+print(json.dumps(server.get_codex_result(launch["job_id"], wait_seconds=5)))
+''')
+        process = subprocess.run(command, cwd=self.repo, env=self.env, timeout=10,
+                                 capture_output=True, text=True, encoding="utf-8", check=True)
+        result = json.loads(process.stdout)
+        self.assertEqual((result["job_id"], result["summary"]), (second, "second"))
+        self.assertEqual(self.snapshot(second), result)
+        self.assertEqual(self.finish(first, "first")["summary"], "first")
+        for job_id, task in ((first, "first"), (second, "second")):
+            record = primary.with_name(job_id + ".jsonl")
+            rows = [json.loads(line) for line in record.read_text().splitlines()]
+            self.assertEqual([row["task_preview"] for row in rows if row["event"] == "started"], [task])
+            self.assertEqual([row["result"]["summary"] for row in rows if row["event"] == "finished"], [task])
+
+    @unittest.skipUnless(os.name == "posix", "Rename an open record")
+    def test_job_keeps_writing_to_its_original_record(self):
+        job_id = self.start("original")
+        path = self.root / "state" / (job_id + ".jsonl")
+        original = path.with_suffix(".old")
+        path.rename(original)
+        replacement = b'{"event":"started","task_preview":"different job"}\n'
+        path.write_bytes(replacement)
+
+        self.assertEqual(self.finish(job_id, "original")["summary"], "original")
+        self.assertEqual(path.read_bytes(), replacement)
+        final = json.loads(original.read_text().splitlines()[-1])
+        self.assertEqual(final["result"]["summary"], "original")
 
     def write_stored(self, job, pid):
         record = self.root / "state" / (job + ".jsonl")

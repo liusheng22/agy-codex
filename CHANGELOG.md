@@ -1,5 +1,10 @@
 # Changelog
 
+## v2.4.0
+
+- The wait window is configurable from a user config file at `~/.config/agy-codex/config.json` (`max_wait_seconds`), outside the plugin directory so upgrades preserve it. The config file takes precedence; `AGY_CODEX_MAX_WAIT` applies when the file has no value. `doctor.py` reports the effective value and its source, `initialize` returns `max_wait_seconds`, and over-limit errors explain how to change the setting.
+- README rewritten around the native-plugin workflow: planning and acceptance stay in Antigravity, implementation is handed to Codex automatically, and Codex's quota carries the heavy work. Docs slimmed with a contents list; macOS GUI notes condensed to the example.
+
 ## v2.3.0
 
 - Publicly released as **AGY Codex (`agy-codex`)** for Antigravity (`agy`). The plugin and MCP server use the new name. Configuration now uses `AGY_CODEX_*` variables, with backward-compatible `CODEX_EXECUTOR_*` fallbacks when the corresponding new variable is unset or blank. To recover jobs from the old default cache, point `AGY_CODEX_STATE_DIR` at the existing jobs directory.

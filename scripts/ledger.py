@@ -102,14 +102,28 @@ class Ledger:
         self.directory = None
         print(f"Warning: job ledger unavailable, using memory only: {exc}", file=sys.stderr)
 
-    def append(self, record_id, event, **fields):
+    def create(self, record_id, **fields):
         if self.directory is None:
-            return
+            return None
         path = self.directory / (record_id + ".jsonl")
         try:
-            flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
-            with os.fdopen(os.open(path, flags, 0o600), "a", encoding="utf-8") as stream:
-                stream.write(json.dumps({"event": event, **fields}) + "\n")
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+            stream = os.fdopen(os.open(path, flags, 0o600), "wb", buffering=0)
+        except FileExistsError:
+            raise
+        except OSError as exc:
+            self.disable(exc)
+            return None
+        self.append(stream, "started", job_id=record_id, **fields)
+        return stream
+
+    def append(self, stream, event, **fields):
+        if stream is None or self.directory is None:
+            return
+        try:
+            line = (json.dumps({"event": event, **fields}) + "\n").encode("utf-8")
+            if stream.write(line) != len(line):
+                raise OSError("Incomplete job ledger write.")
         except OSError as exc:
             self.disable(exc)
 

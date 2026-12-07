@@ -1,11 +1,13 @@
 ---
 name: agy-codex
-description: In Antigravity (agy) or another MCP client, delegate project implementation or read-only review to the local Codex CLI when the user requests Codex or the project enables handoff. Handle pure Q&A and plan-only requests locally without calling Codex. 用户指定 Codex 或项目启用交接时，用于项目实施或只读审查。纯问答、仅要方案时由当前会话作答，不调用 Codex。
+description: Delegate implementation or read-only review to the local Codex CLI from Antigravity (agy). Use when the user asks for Codex or the project enables handoff; handle pure questions and plans locally. 用户指定 Codex 或项目启用交接时，把实施或只读审查交给本机 Codex CLI；纯问答和仅要方案由当前会话处理。
 ---
 
 # AGY Codex for Antigravity (`agy`)
 
 ## Prepare the handoff
+
+When the user asks for implementation, announce the handoff and call `start_codex` in the same turn; do not end the turn after only announcing it.
 
 Use the user's language for the task, progress reports and final result. Include the authorized goal, relevant files, constraints and runnable acceptance checks. Use `read` for review and `apply` for authorized changes. For screenshots, pass readable local image paths in `images` and explain in `task` what Codex should examine or reproduce.
 
@@ -22,7 +24,7 @@ Only the operator sets `AGY_CODEX_APPLY_SANDBOX` in the executor environment. Wh
 
 Call `start_codex` with an absolute `workdir`, a self-contained `task` and the chosen `mode`. Pass `model`, `effort`, `profile` and `timeout` when specified. Use `add_dirs` for additional directories the task needs. Keep the returned `job_id`. Sessions persist by default. Use `ephemeral: true` for a one-off job that needs no follow-up. The `ephemeral` and `worktree` options are mutually exclusive.
 
-Call `get_codex_result` with only `job_id`. Repeat if still running. Each call waits for completion for up to 55 seconds by default (`AGY_CODEX_MAX_WAIT` sets the window). Intermediate commands do not wake the host model.
+Call `get_codex_result` with only `job_id`; repeat if still running. The wait window defaults to 55 seconds and is configurable through `max_wait_seconds` in the agy-codex config file or `AGY_CODEX_MAX_WAIT`, then a client restart. Intermediate commands do not wake the host model.
 
 For parallel jobs, prefer one `wait_codex_jobs` call with their `job_ids`. It wakes on the first completion. Continue with `running_job_ids`, or pass `wait_all: true` to wait for all jobs within the window.
 

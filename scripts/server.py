@@ -17,23 +17,15 @@ from functools import partial
 from pathlib import Path
 
 from execute import (APPLY_SANDBOX, DEFAULT_EFFORT, DEFAULT_MODEL, DEFAULT_PROFILE, EFFORTS,
-                     SANDBOX, env_value, git_head, git_root)
+                     SANDBOX, config_path, env_value, git_head, git_root, resolve_max_wait)
 from ledger import Ledger, StoredJob, utc_now
+from version import VERSION
 
 
-def parse_max_wait():
-    value = env_value("MAX_WAIT")
-    if not value:
-        return 55
-    try:
-        seconds = int(value)
-    except ValueError:
-        print("Warning: AGY_CODEX_MAX_WAIT must be an integer. Using 55.", file=sys.stderr)
-        return 55
-    limit = max(1, min(300, seconds))
-    if limit != seconds:
-        print(f"Warning: AGY_CODEX_MAX_WAIT clamped to {limit}.", file=sys.stderr)
-    return limit
+MAX_WAIT_SECONDS, MAX_WAIT_SOURCE = resolve_max_wait()
+DEFAULT_WAIT_SECONDS = MAX_WAIT_SECONDS
+WAIT_SECONDS = {"type": "integer", "minimum": 0, "maximum": MAX_WAIT_SECONDS,
+                "default": DEFAULT_WAIT_SECONDS}
 
 
 def tool(name, description, properties, required=()):
@@ -45,10 +37,6 @@ def tool(name, description, properties, required=()):
     }
 
 
-MAX_WAIT_SECONDS = parse_max_wait()
-DEFAULT_WAIT_SECONDS = MAX_WAIT_SECONDS
-WAIT_SECONDS = {"type": "integer", "minimum": 0, "maximum": MAX_WAIT_SECONDS,
-                "default": DEFAULT_WAIT_SECONDS}
 STRING = {"type": "string", "minLength": 1, "pattern": r"\S"}
 STRINGS = {"type": "array", "items": STRING}
 FLAG = {"type": "boolean", "default": False}
@@ -126,7 +114,15 @@ def validate_arguments(name, arguments):
     for key, value in arguments.items():
         if key not in schema["properties"]:
             raise ValueError(f"Unknown argument: {key}")
-        validate_value(key, value, schema["properties"][key])
+        try:
+            validate_value(key, value, schema["properties"][key])
+        except ValueError as exc:
+            if key == "wait_seconds" and "at most" in str(exc):
+                raise ValueError(
+                    f"{exc} Configure max_wait_seconds in {config_path()} "
+                    "or set AGY_CODEX_MAX_WAIT, then restart the agy session."
+                ) from None
+            raise
 
 
 MAX_FINISHED_JOBS = 100
@@ -143,7 +139,6 @@ def paths_overlap(a, b):
 
 class Job:
     def __init__(self, workdir, task, selection, session_id, worktree, write_scope, argv):
-        self.job_id = uuid.uuid4().hex[:12]
         self.workdir = workdir
         self.task_preview = task.strip()[:120]
         self.selection = selection
@@ -158,6 +153,7 @@ class Job:
         self.stopping = False
         self.events = deque(maxlen=200)
         self.files = {}
+        self.record = None
         stderr = tempfile.TemporaryFile()
         try:
             with tempfile.TemporaryFile(mode="w+", encoding="utf-8") as request:
@@ -168,14 +164,26 @@ class Job:
                     encoding="utf-8", errors="replace",
                     creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0,
                 )
-            ledger.append(self.job_id, "started", job_id=self.job_id, workdir=str(workdir),
-                          selection=selection, worktree=worktree, write_scope=list(map(str, write_scope)),
-                          task_preview=self.task_preview, pid=self.process.pid, started_at=utc_now(),
-                          session_id=session_id)
+            # The caller holds jobs_lock. Exclusive creation also claims the ID across processes.
+            while True:
+                self.job_id = uuid.uuid4().hex[:12]
+                if self.job_id in jobs:
+                    continue
+                try:
+                    self.record = ledger.create(
+                        self.job_id, workdir=str(workdir), selection=selection, worktree=worktree,
+                        write_scope=list(map(str, write_scope)), task_preview=self.task_preview,
+                        pid=self.process.pid, started_at=utc_now(), session_id=session_id,
+                    )
+                except FileExistsError:
+                    continue
+                break
             self.reader = threading.Thread(target=self.collect, args=(stderr,), daemon=True)
             self.reader.start()
         except BaseException:
             stderr.close()
+            if self.record is not None:
+                self.record.close()
             if hasattr(self, "process"):
                 self.process.terminate()
                 self.process.wait()
@@ -193,7 +201,7 @@ class Job:
     def record_session(self, session_id):
         if session_id and session_id != self.session_id:
             self.session_id = session_id
-            ledger.append(self.job_id, "session", session_id=session_id, at=utc_now())
+            ledger.append(self.record, "session", session_id=session_id, at=utc_now())
 
     def audit_scope(self):
         base = self.worktree_path or self.workdir
@@ -214,7 +222,10 @@ class Job:
         with stderr, self.process.stdout as output:
             try:
                 for line in output:
-                    event = json.loads(line)
+                    try:
+                        event = json.loads(line, parse_float=finite_number, parse_constant=finite_number)
+                    except (ValueError, RecursionError):
+                        continue
                     if not isinstance(event, dict):
                         continue
                     progress = event.get("progress")
@@ -226,7 +237,12 @@ class Job:
                             self.record_session(progress.get("session_id"))
                             self.record_files(progress.get("files"))
                             changed.notify_all()
-                    elif "status" in event:
+                    elif event.get("status") in ("completed", "failed", "cancelled", "timeout"):
+                        if event["status"] == "completed" and not isinstance(event.get("summary"), str):
+                            continue
+                        if any(event.get(key) is not None and not isinstance(event[key], str)
+                               for key in ("session_id", "worktree_path")):
+                            continue
                         result = event
                 self.process.wait()
                 if result is None:
@@ -256,8 +272,10 @@ class Job:
                 result["files_changed_shared_workdir"] = True
             self.result = result
             self.finished = time.monotonic()
-            ledger.append(self.job_id, "finished", result=result, session_id=self.session_id,
+            ledger.append(self.record, "finished", result=result, session_id=self.session_id,
                           elapsed_seconds=self.elapsed(), finished_at=utc_now())
+            if self.record is not None:
+                self.record.close()
             prune_finished()
             ledger.prune(MAX_FINISHED_JOBS)
             changed.notify_all()
@@ -517,7 +535,8 @@ def dispatch(method, params, poll=blocking_poll):
     if method == "initialize":
         return {"protocolVersion": params.get("protocolVersion", "2025-03-26"),
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": "agy-codex", "version": "2.3.0"}}
+                "serverInfo": {"name": "agy-codex", "version": VERSION},
+                "max_wait_seconds": MAX_WAIT_SECONDS}
     if method == "ping":
         return {}
     if method == "tools/list":

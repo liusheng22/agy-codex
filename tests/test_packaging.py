@@ -1,5 +1,6 @@
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -14,15 +15,17 @@ class PackagingTests(unittest.TestCase):
     def test_plugin_manifest(self):
         manifest = json.loads((ROOT / "plugin.json").read_text(encoding="utf-8"))
         for field, value in {"name": "agy-codex", "displayName": "AGY Codex",
-                             "version": "2.3.0", "license": "MIT", "category": "Developer Tools"}.items():
+                             "license": "MIT", "category": "Developer Tools"}.items():
             self.assertEqual(manifest[field], value)
         self.assertEqual(manifest["logo"], "assets/logo.svg")
         self.assertTrue((ROOT / manifest["logo"]).is_file())
         self.assertEqual(manifest["author"], {"name": "liusheng22", "url": "https://github.com/liusheng22"})
         for field in ("homepage", "repository"):
             self.assertEqual(manifest[field], "https://github.com/liusheng22/agy-codex")
-        self.assertIn("Native Antigravity (agy) plugin and MCP server", manifest["description"])
-        self.assertEqual(manifest["keywords"], ["antigravity", "agy", "codex", "mcp", "code-review", "git-worktree"])
+        self.assertIn("Antigravity plugin", manifest["description"])
+        self.assertIn("Codex CLI", manifest["description"])
+        self.assertEqual(manifest["keywords"], ["antigravity", "agy", "gemini", "codex", "mcp",
+                                                "orchestrator", "code-review", "git-worktree"])
         prompts = manifest["suggestedPrompts"]
         self.assertIsInstance(prompts, list)
         self.assertTrue(prompts)
@@ -36,6 +39,24 @@ class PackagingTests(unittest.TestCase):
         self.assertEqual(server["args"], ["${PLUGIN_ROOT}/scripts/server.py"])
         script = Path(server["args"][0].replace("${PLUGIN_ROOT}", str(ROOT)))
         self.assertTrue(script.is_file())
+
+    def test_standalone_server_version_matches_manifest(self):
+        manifest = json.loads((ROOT / "plugin.json").read_text(encoding="utf-8"))
+        request = {"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                   "params": {"protocolVersion": "2025-03-26"}}
+        with tempfile.TemporaryDirectory() as directory:
+            install_dir = Path(directory)
+            shutil.copy2(ROOT / "SKILL.md", install_dir)
+            shutil.copytree(ROOT / "scripts", install_dir / "scripts")
+            result = subprocess.run(
+                [sys.executable, str(install_dir / "scripts/server.py")],
+                input=json.dumps(request) + "\n", cwd=install_dir,
+                env={**os.environ, "AGY_CODEX_STATE_DIR": "off"},
+                capture_output=True, text=True, timeout=10,
+            )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["result"]["serverInfo"],
+                         {"name": manifest["name"], "version": manifest["version"]})
 
     def test_plugin_skill_matches_standalone_copy(self):
         skill = ROOT / "SKILL.md"
@@ -125,6 +146,19 @@ else:
             with self.subTest(raw=raw):
                 self.env["AGY_CODEX_APPLY_SANDBOX"] = raw
                 self.assertEqual(self.run_doctor(1)["checks"]["codex"]["apply_sandbox"], expected)
+
+    def test_doctor_reports_wait_window_from_config_and_env(self):
+        config = self.root / ".config" / "agy-codex" / "config.json"
+        config.parent.mkdir(parents=True)
+        config.write_text('{"max_wait_seconds": 120}', encoding="utf-8")
+        self.env["AGY_CODEX_MAX_WAIT"] = "80"
+        limits = self.run_doctor(1)["checks"]["limits"]
+        self.assertEqual(limits["max_wait_seconds"], 120)
+        self.assertIn("config.json", limits["source"])
+        config.unlink()
+        limits = self.run_doctor(1)["checks"]["limits"]
+        self.assertEqual(limits["max_wait_seconds"], 80)
+        self.assertEqual(limits["source"], "AGY_CODEX_MAX_WAIT")
 
     def test_missing_codex_exits_one_with_json(self):
         report = self.run_doctor(1)

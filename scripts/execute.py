@@ -26,6 +26,56 @@ def env_value(suffix, default=""):
     return default
 
 
+def config_path():
+    """Return the user configuration file. It lives outside the plugin so upgrades keep it."""
+    explicit = env_value("CONFIG").strip()
+    if explicit:
+        return Path(explicit).expanduser()
+    base = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
+    return Path(base).expanduser() / "agy-codex" / "config.json"
+
+
+def load_config():
+    path = config_path()
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as exc:
+        print(f"Warning: cannot read {path}: {exc}", file=sys.stderr)
+        return {}
+    if not isinstance(data, dict):
+        print(f"Warning: {path} must contain a JSON object.", file=sys.stderr)
+        return {}
+    return data
+
+
+MAX_WAIT_DEFAULT = 55
+MAX_WAIT_LIMIT = 300
+
+
+def resolve_max_wait():
+    """Resolve the wait window and where it came from: user config, env, then default."""
+    configured = load_config().get("max_wait_seconds")
+    if configured is not None:
+        value, source = str(configured), str(config_path())
+    else:
+        value = env_value("MAX_WAIT")
+        source = "AGY_CODEX_MAX_WAIT"
+        if not value.strip():
+            return MAX_WAIT_DEFAULT, "default"
+    try:
+        seconds = int(value)
+    except ValueError:
+        print(f"Warning: {source} must be an integer number of seconds. "
+              f"Using {MAX_WAIT_DEFAULT}.", file=sys.stderr)
+        return MAX_WAIT_DEFAULT, source
+    limit = max(1, min(MAX_WAIT_LIMIT, seconds))
+    if limit != seconds:
+        print(f"Warning: {source} clamped to {limit} seconds.", file=sys.stderr)
+    return limit, source
+
+
 DEFAULT_MODEL = env_value("MODEL", None)
 DEFAULT_EFFORT = env_value("EFFORT", None)
 DEFAULT_PROFILE = env_value("PROFILE", None)

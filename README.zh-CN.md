@@ -2,7 +2,19 @@
 
 # AGY Codex
 
-AGY Codex（`agy-codex`）是 Antigravity (`agy`) 原生插件，可将项目实施或只读审查交给本机 Codex CLI，并在同一个对话中跟进任务、核对结果。其他 MCP 客户端也可以连接插件附带的 stdio 服务。
+> Codex 降智但额度多，Antigravity 好用但额度不够。选谁呢？小孩子才做选择，成年人全都要！
+
+装上之后，你在 Antigravity 里正常提需求，实际干活儿执行的自动交给 Codex。用 Codex 的额度干活，用 Antigravity 提需求和验收，既把活儿干好又能让 Antigravity 额度超级耐用！
+
+**目录**：[为什么存在](#agy-codex-为什么存在) · [工作原理](#工作原理) · [环境要求](#环境要求) · [安装](#安装) · [交接示例](#antigravity-agy-完整交接示例) · [并行执行](#在同一目录并行执行) · [Token 消耗](#控制宿主-token-消耗) · [工具参考](#工具参考) · [故障排查](#恢复与故障排查)
+
+![Antigravity CLI 示例，两项 Codex 任务并行执行并通过测试](assets/agy-codex-demo.gif)
+
+## AGY Codex 为什么存在
+
+OpenAI 已移除弃用的 `codex mcp-server` 命令，曾为 Claude Code 提供单次调用的 `claude-code-mcp` 也已归档。[OpenAI 移除记录](https://github.com/openai/codex/pull/42993) · [已归档项目](https://github.com/steipete/claude-code-mcp)
+
+AGY Codex 把 `codex exec --json` 封装为本地 MCP 服务。客户端可以创建任务、等待一个或多个任务、取消正在运行的任务，并查回持久化结果。Codex 沿用你已有的服务商和模型配置。
 
 ## 工作原理
 
@@ -31,27 +43,18 @@ flowchart LR
 
 ### 方案 A — Antigravity (`agy`) 原生插件
 
-从 GitHub 直接安装插件，即可一起安装 Skill 并注册 MCP 服务。
+从 GitHub 安装插件，会一起安装 Skill 并注册 MCP 服务。
 
 ```sh
 agy plugin install https://github.com/liusheng22/agy-codex
 agy plugin list
 ```
 
-安装前可运行 `agy plugin validate --strict https://github.com/liusheng22/agy-codex` 校验远端插件。也可以从本地克隆安装。
-
-```sh
-git clone https://github.com/liusheng22/agy-codex
-cd agy-codex
-agy plugin install "$PWD"
-agy plugin list
-```
-
-从手工注册切换过来时，用 `agy mcp remove` 加原先注册的服务名移除重复工具。进入需要审查或修改的项目，新开一个 Antigravity (`agy`) 会话。
+安装前可用 `agy plugin validate --strict https://github.com/liusheng22/agy-codex` 校验。改为本地克隆时，在克隆目录执行 `agy plugin install "$PWD"`。若之前手工注册过同名服务，先用 `agy mcp remove` 移除，避免重复工具；然后在项目里新开 agy 会话。
 
 ### 方案 B — 独立 Skill 与手工 MCP 注册
 
-保留根目录的 `SKILL.md` 及完整的 `scripts/` 目录。以下命令从仓库根目录执行，把两者安装到 agy 的默认用户 Skill 目录，并从安装位置注册 MCP 服务。
+保留根目录的 `SKILL.md` 及完整的 `scripts/` 目录。以下命令从仓库根目录执行，把两者安装到 agy 的默认用户 Skill 目录，并从安装位置注册 MCP 服务。插件安装使用 `skills/agy-codex/SKILL.md`；根目录这份供独立安装和直接投放使用，CI 会校验两份一致。
 
 ```sh
 skill_dir="$HOME/.gemini/config/skills/agy-codex"
@@ -76,6 +79,18 @@ agy mcp list
 ```
 
 修改配置后重启客户端或重新加载配置。示例提供项目级交接规则、可复用的 agy Agent 和恢复对话时使用的 Hook。[项目规则](examples/agy-project-rule.md) · [agy 配置指南](examples/agy-cli-setup.md)
+
+### Claude Code
+
+在需要操作的项目目录下，用本地项目作用域注册独立服务。将脚本路径换成实际安装位置的绝对路径。
+
+```sh
+claude mcp add --scope local --transport stdio agy-codex -- \
+  python3 /absolute/path/to/agy-codex/scripts/server.py
+claude mcp list
+```
+
+看到 `agy-codex` 已连接后，在同一项目打开 Claude Code，让它把只读审查交给 AGY Codex，等任务完成，再对照文件核验结论。
 
 ### 验证安装
 
@@ -129,7 +144,7 @@ agy
 | 工具 | 参数 | 返回值与用法 |
 | --- | --- | --- |
 | `start_codex` | 必填 `workdir` 和 `task`，可选参数见下表。 | 启动任务，返回 `job_id`。 |
-| `get_codex_result` | `job_id`，可选 `wait_seconds`（0–55 秒，默认值和上限由 `AGY_CODEX_MAX_WAIT` 设置）、`include_progress`（默认 `false`）、`after_progress`（非负整数）。 | 默认等到任务结束或本次等待到期。运行中仅返回编号、状态和耗时，有数据时附会话编号、最新事件序号与类型、变更文件数。结束时返回启动参数、结果和已报告的文件路径。传 `include_progress: true` 可查看最近最多 20 条事件及已报告的路径。传游标还会在有新事件时提前返回最近最多 20 条增量事件，下次使用 `last_progress.seq`。 |
+| `get_codex_result` | `job_id`，可选 `wait_seconds`（0 到当前等待窗口，默认 55，见[环境变量](#环境变量)）、`include_progress`（默认 `false`）、`after_progress`（非负整数）。 | 默认等到任务结束或本次等待到期。运行中仅返回编号、状态和耗时，有数据时附会话编号、最新事件序号与类型、变更文件数。结束时返回启动参数、结果和已报告的文件路径。传 `include_progress: true` 可查看最近最多 20 条事件及已报告的路径。传游标还会在有新事件时提前返回最近最多 20 条增量事件，下次使用 `last_progress.seq`。 |
 | `wait_codex_jobs` | 非空的 `job_ids` 数组，可选 `wait_seconds`（同上）、`wait_all` 和 `include_progress`（均默认 `false`）。 | 默认等任一任务结束，传 `wait_all: true` 则等全部结束，到达本次等待时限也会返回。结果含 `all_done`、已结束和运行中的编号，以及按输入顺序去重的任务快照。失败、取消或超时见各任务状态。 |
 | `cancel_codex` | `job_id` | 停止正在运行的任务。再次取消已结束的任务会返回原结果及 `already_finished: true`。取消后核查已写入的文件。 |
 | `list_codex_jobs` | 可选 `status`（默认 `all`，也可用 `running` 或 `finished`）及 `workdir`（绝对路径）。 | 返回内存和磁盘中的任务，包含编号、状态、工作目录和任务预览。可用返回的编号查询结果。 |
@@ -166,7 +181,16 @@ MCP 服务进程读取以下环境变量。工具调用显式传入的参数优�
 | `AGY_CODEX_PROFILE` | 默认的 Codex 命名配置档案。 |
 | `AGY_CODEX_TIMEOUT` | 默认执行时限，以秒为单位，默认为 `0`。 |
 | `AGY_CODEX_STATE_DIR` | 任务记录目录，默认使用 `$XDG_CACHE_HOME/agy-codex/jobs` 或 `~/.cache/agy-codex/jobs`。设为 `off` 或 `none` 可关闭持久化。目录不可写时退回内存。 |
-| `AGY_CODEX_MAX_WAIT` | 单次等待的默认秒数和上限。默认为 55，可设为 1–300。常见 MCP 客户端会在 60 秒后超时，agy 等支持较长请求的宿主可设为 120–150 秒。 |
+| `AGY_CODEX_CONFIG` | 用户配置文件路径，默认 `$XDG_CONFIG_HOME/agy-codex/config.json` 或 `~/.config/agy-codex/config.json`。文件在插件目录之外，升级插件不会覆盖；其中的 `max_wait_seconds` 优先于环境变量。 |
+| `AGY_CODEX_MAX_WAIT` | 单次等待的默认秒数和上限。没有配置文件时生效。默认为 55，可设为 1–300。常见 MCP 客户端会在 60 秒后超时，agy 等支持较长请求的宿主可设为 120–150 秒。 |
+
+等待窗口可以直接写进用户配置文件，改完重启客户端（新开 agy 会话）生效。这个文件不受插件升级影响：
+
+```json
+{"max_wait_seconds": 100}
+```
+
+调完运行 `python3 scripts/doctor.py`，`Wait window` 一行显示当前生效值和来源。工具调用传入的 `wait_seconds` 超过上限时，报错也会给出修改路径。
 
 若两处均未指定模型、档位或配置档案，Codex 会沿用自身配置。手工注册 agy MCP 服务时，将各个 `--env` 放在服务名称前面。把示例中的 Codex 路径换成你本机 `command -v codex` 的输出。
 
@@ -177,26 +201,7 @@ agy mcp add --env AGY_CODEX_BIN=/absolute/path/to/codex \
 
 ### macOS 浏览器与 GUI 验证
 
-macOS 受限 Seatbelt 沙箱中启动 Chrome 等 GUI 应用包，即使传入 `--headless`，也可能在 `_RegisterApplication` 触发 `SIGABRT` 并弹出系统崩溃报告。第一层防护会在新受限会话中提示将 GUI 启动交给宿主。在宿主浏览器验证 DOM、页面渲染和 WebGL，需要复查时通过 `images` 传回截图。第三层防护检查已结束的命令：命令包含 `.app/Contents/MacOS/` 且退出码为 134 或 -6 时，结果的 `warnings` 会记录一次 `macos_sandbox_gui_app_crash`。
-
-需要在启动前拦截时，可启用第二层防护。将 GUI Hook 合并到**用户级** `~/.codex/hooks.json` 的 Bash `PreToolUse` 列表。Codex exec 会忽略未受信任项目的 `.codex/hooks.json`。将示例路径替换为实际绝对路径，并保留已有 Hook。第二项演示如何与已有的 RTK Hook 共存，仅在使用 RTK 时保留。
-在 codex-cli 0.172.0 中，添加 Hook 后须在交互式 `codex` 会话中确认信任更新后的 `~/.codex/hooks.json` 一次（信任记录保存在 `~/.codex/.hook-trust/`），在此之前 `codex exec` 会静默跳过新 Hook。
-
-```json
-{
-  "hooks": {
-    "PreToolUse": [{
-      "matcher": "Bash",
-      "hooks": [
-        {"type": "command", "command": "\"/absolute/path/to/agy-codex/examples/codex/block-sandbox-gui-apps.py\""},
-        {"type": "command", "command": "rtk hook codex"}
-      ]
-    }]
-  }
-}
-```
-
-启动器通过 `AGY_CODEX_SANDBOX` 和 `CODEX_EXECUTOR_SANDBOX` 将实际沙箱模式同时传给新旧 Codex Hook。Hook 仅在执行器创建的 macOS 受限沙箱中生效。诊断报告的 `checks.codex.apply_sandbox` 显示操作者设置。关闭沙箱的实施任务会在启动响应、最终结果和任务日志中记录 `"sandbox": "danger-full-access"`。
+受限沙箱里启动 Chrome 等 GUI 应用包可能触发 `SIGABRT` 崩溃弹窗。浏览器与 WebGL 验证留在宿主，通过 `images` 传截图给 Codex 复查；已结束命令的崩溃会记录 `macos_sandbox_gui_app_crash`。需要启动前拦截时，按 [GUI Hook 示例](examples/codex/block-sandbox-gui-apps.py)合并用户级 `~/.codex/hooks.json`（codex-cli 0.172.0 需在交互式会话信任一次）。Hook 只在受限沙箱中生效，模式经 `AGY_CODEX_SANDBOX` / `CODEX_EXECUTOR_SANDBOX` 传入；操作者设置见 `checks.codex.apply_sandbox`。
 
 ### 直接运行执行器
 
@@ -212,7 +217,7 @@ printf '%s\n' 'List the main entry points.' | python3 scripts/execute.py --mode 
 | --- | --- |
 | 客户端看不到工具 | 重新打开客户端。方案 A 检查 `agy plugin list`，方案 B 检查 `agy mcp list`。手工注册时，确认脚本绝对路径正确且客户端能启动 `python3`。 |
 | Codex 启动或认证失败 | 用服务进程的环境运行诊断脚本。如果客户端的 `PATH` 不同，设置 `AGY_CODEX_BIN`。检查 Codex 服务商配置。使用登录方式认证时，可运行 `codex login status`。 |
-| `get_codex_result` 静默查询返回 `running` | 本次等待已到期，默认等 55 秒，可通过 `AGY_CODEX_MAX_WAIT` 调整。继续轮询同一编号。需要实时进度或排查停滞时，传 `wait_seconds: 0` 和 `include_progress: true`，可查看最近最多 20 条事件。 |
+| `get_codex_result` 静默查询返回 `running` | 本次等待已到期，默认等 55 秒；可在用户配置文件写 `max_wait_seconds`，或设置 `AGY_CODEX_MAX_WAIT`，重启客户端后生效。继续轮询同一编号。需要实时进度或排查停滞时，传 `wait_seconds: 0` 和 `include_progress: true`，可查看最近最多 20 条事件。 |
 | 客户端重连或遗失任务编号 | MCP 重启或 `agy --resume` 后，使用同一状态目录，调用 `list_codex_jobs` 和 `get_codex_result` 找回结果及 `session_id`。若缺少结束记录且启动进程已退出，状态为 `interrupted`。检查已有改动后，按需续接剩余工作。仍在运行的任务由原服务负责取消。 |
 | 任务超时或被取消 | 先检查实际文件和最近一次结果，再把剩余工作交给 Codex。中途取消或超时可能留下已做的部分修改。 |
 | 工作树、续接或图片选项报错 | 核对所选可执行文件的 `codex exec --help`、`codex exec resume --help` 和诊断报告的功能检查项，再按出错选项核对 Git 目录、会话 ID 或本地图片路径。 |

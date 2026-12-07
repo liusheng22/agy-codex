@@ -2,7 +2,19 @@ English | [简体中文](README.zh-CN.md)
 
 # AGY Codex
 
-AGY Codex (`agy-codex`) is a native Antigravity (`agy`) plugin for delegating project implementation and read-only reviews to your local Codex CLI. Follow the job and verify its results in the same conversation. Other MCP clients can connect to the bundled stdio server.
+> Codex is getting dumb but the quota is huge. Antigravity is great but the quota is never enough. Why choose? Run both.
+
+Once installed, you just ask in Antigravity as usual. The actual work is handed to Codex automatically: Codex burns its own quota, Antigravity keeps the asking and the acceptance, and both get the job done with Antigravity's quota lasting a lot longer.
+
+**Contents**: [Why](#why-agy-codex-exists) · [How it works](#how-it-works) · [Requirements](#requirements) · [Install](#install) · [Handoff example](#antigravity-agy-full-handoff-example) · [Parallel jobs](#parallel-jobs-in-the-same-directory) · [Token use](#controlling-host-token-use) · [Tool reference](#tool-reference) · [Troubleshooting](#recovery-and-troubleshooting)
+
+![Example workflow in Antigravity CLI showing two parallel Codex jobs and the final test results](assets/agy-codex-demo.gif)
+
+## Why AGY Codex exists
+
+OpenAI removed the deprecated `codex mcp-server` command, and the one-shot Claude Code bridge `claude-code-mcp` is archived. [OpenAI removal](https://github.com/openai/codex/pull/42993) · [Archived bridge](https://github.com/steipete/claude-code-mcp)
+
+AGY Codex wraps `codex exec --json` as a local MCP service. A client can start a job, wait for one or several jobs, cancel a running job, and retrieve persisted results. Codex uses your existing provider and model configuration.
 
 ## How it works
 
@@ -31,27 +43,18 @@ The client sends a self-contained task and an absolute project directory. In v2.
 
 ### Option A — Native Antigravity (`agy`) plugin
 
-Install the skill and MCP server together from GitHub.
+Install the plugin from GitHub; it installs the skill and registers the MCP server together.
 
 ```sh
 agy plugin install https://github.com/liusheng22/agy-codex
 agy plugin list
 ```
 
-For an optional check before installation, run `agy plugin validate --strict https://github.com/liusheng22/agy-codex`. To install from a local clone instead, run the following commands.
-
-```sh
-git clone https://github.com/liusheng22/agy-codex
-cd agy-codex
-agy plugin install "$PWD"
-agy plugin list
-```
-
-If switching from manual registration, use `agy mcp remove` with the previously registered server name to avoid duplicate tools. Open a new Antigravity (`agy`) conversation in the project you want Codex to inspect or edit.
+Optionally validate first with `agy plugin validate --strict https://github.com/liusheng22/agy-codex`. To install from a local clone, run `agy plugin install "$PWD"` in the clone. If you previously registered the server manually, remove it with `agy mcp remove` to avoid duplicate tools, then open a new agy conversation in your project.
 
 ### Option B — standalone skill and manual MCP registration
 
-Keep the root `SKILL.md` and its entire `scripts/` directory together. Run the following from this repository to install them under agy's default user skill directory and register the server from that copy.
+Keep the root `SKILL.md` and its entire `scripts/` directory together. Run the following from this repository to install them under agy's default user skill directory and register the server from that copy. The plugin install uses `skills/agy-codex/SKILL.md`; the root copy serves standalone installs and direct drops, and CI keeps the two identical.
 
 ```sh
 skill_dir="$HOME/.gemini/config/skills/agy-codex"
@@ -76,6 +79,18 @@ For another skill-enabled platform, put the same bundle in its skill directory. 
 ```
 
 Restart or reload the client after changing its configuration. Optional examples cover project-wide handoff rules, a reusable agy agent and a conversation-resume hook. [Project rule](examples/agy-project-rule.md) (Chinese) · [agy setup](examples/agy-cli-setup.md) (Chinese)
+
+### Claude Code
+
+From the project you want to work on, register the standalone server with local project scope. Replace the script path with the absolute path to your installed copy.
+
+```sh
+claude mcp add --scope local --transport stdio agy-codex -- \
+  python3 /absolute/path/to/agy-codex/scripts/server.py
+claude mcp list
+```
+
+After `agy-codex` shows as connected, open Claude Code in that project and ask it to send a read-only review to AGY Codex, wait for the job, and verify the findings against the files.
 
 ### Verify the installation
 
@@ -129,7 +144,7 @@ On hosts such as agy, a lightweight subagent can dispatch jobs, poll quietly, ru
 | Tool | Arguments | Result and use |
 | --- | --- | --- |
 | `start_codex` | `workdir` and `task` required. Options below. | Starts a job and returns its `job_id`. |
-| `get_codex_result` | `job_id`, optional `wait_seconds` (0–55, default and maximum set by `AGY_CODEX_MAX_WAIT`), `include_progress` (default `false`), `after_progress` (integer ≥ 0) | By default, waits for completion or expiry. A running reply gives ID, status, elapsed time and, when available, session ID, latest event sequence and kind, and changed-file count. A terminal reply includes launch parameters, result and reported file paths. `include_progress: true` adds up to 20 recent events and any reported paths. A cursor also wakes on new events and returns up to 20 events after it. Advance the cursor to `last_progress.seq`. |
+| `get_codex_result` | `job_id`, optional `wait_seconds` (0 up to the configured wait window, 55 by default — see [Environment](#environment)), `include_progress` (default `false`), `after_progress` (integer ≥ 0) | By default, waits for completion or expiry. A running reply gives ID, status, elapsed time and, when available, session ID, latest event sequence and kind, and changed-file count. A terminal reply includes launch parameters, result and reported file paths. `include_progress: true` adds up to 20 recent events and any reported paths. A cursor also wakes on new events and returns up to 20 events after it. Advance the cursor to `last_progress.seq`. |
 | `wait_codex_jobs` | Nonempty `job_ids`, optional `wait_seconds` (same limits), `wait_all` and `include_progress` (both default `false`) | Waits until any listed job finishes, all finish with `wait_all: true`, or the window expires. Returns `all_done`, finished and running IDs, and one snapshot per distinct ID in input order. Check individual statuses for failures, cancellations and timeouts. |
 | `cancel_codex` | `job_id` | Stops a running job. A repeated call on a finished job returns its result with `already_finished: true`. Inspect partial edits after cancellation. |
 | `list_codex_jobs` | Optional `status` (`all` by default, `running` or `finished`), optional absolute `workdir` | Lists live and persisted jobs with their IDs, statuses, working directories and task previews. Use a listed ID to inspect its result. |
@@ -166,7 +181,16 @@ The MCP server reads the following environment variables. An explicit tool argum
 | `AGY_CODEX_PROFILE` | Default named Codex profile. |
 | `AGY_CODEX_TIMEOUT` | Default execution timeout in seconds, `0` by default. |
 | `AGY_CODEX_STATE_DIR` | Directory for job records. Defaults to `$XDG_CACHE_HOME/agy-codex/jobs` or `~/.cache/agy-codex/jobs`. Set to `off` or `none` to disable persistence. An unwritable directory falls back to memory. |
-| `AGY_CODEX_MAX_WAIT` | Default and maximum seconds per poll. Defaults to 55, range 1–300. Standard MCP clients often time out at 60 seconds. Hosts with longer request timeouts, such as agy, can use 120–150 seconds. |
+| `AGY_CODEX_CONFIG` | Path to the user config file. Defaults to `$XDG_CONFIG_HOME/agy-codex/config.json` or `~/.config/agy-codex/config.json`. It lives outside the plugin, so upgrades keep it, and its `max_wait_seconds` takes precedence over the environment variable. |
+| `AGY_CODEX_MAX_WAIT` | Default and maximum seconds per poll, used when the config file has no value. Defaults to 55, range 1–300. Standard MCP clients often time out at 60 seconds. Hosts with longer request timeouts, such as agy, can use 120–150 seconds. |
+
+Set the wait window in the user config file and restart the client (start a new agy session) for it to take effect. The file survives plugin upgrades:
+
+```json
+{"max_wait_seconds": 100}
+```
+
+After changing it, run `python3 scripts/doctor.py`; the `Wait window` line shows the effective value and its source. If a tool call asks for more than the limit, the error also points to this setting.
 
 When the model, effort or profile is omitted at both levels, Codex uses its own settings. With manual agy registration, place each `--env` before the server name. Replace the binary path with the output of `command -v codex` on your machine.
 
@@ -177,26 +201,7 @@ agy mcp add --env AGY_CODEX_BIN=/absolute/path/to/codex \
 
 ### macOS browser and GUI verification
 
-On macOS, starting a GUI bundle such as Chrome in a restricted Seatbelt sandbox can abort in `_RegisterApplication` with `SIGABRT` and open a system crash dialog, even with `--headless`. New restricted sessions receive a prompt to leave GUI launches to the host (layer 1). Verify DOM, rendered pages and WebGL in the host browser and pass screenshots via `images` for follow-up. A completed command containing `.app/Contents/MacOS/` with exit code 134 or -6 adds `macos_sandbox_gui_app_crash` to the result's `warnings` once (layer 3).
-
-For an optional pre-launch block (layer 2), merge the GUI hook into the Bash `PreToolUse` hooks in **user-level** `~/.codex/hooks.json`. Codex exec ignores untrusted project-level `.codex/hooks.json`. Replace the absolute example path and preserve existing hooks. The second entry illustrates an existing RTK hook and is only needed if you use RTK.
-With codex-cli 0.172.0, `codex exec` silently skips the new hook until you approve the updated `~/.codex/hooks.json` once in an interactive `codex` session (Codex records approval under `~/.codex/.hook-trust/`).
-
-```json
-{
-  "hooks": {
-    "PreToolUse": [{
-      "matcher": "Bash",
-      "hooks": [
-        {"type": "command", "command": "\"/absolute/path/to/agy-codex/examples/codex/block-sandbox-gui-apps.py\""},
-        {"type": "command", "command": "rtk hook codex"}
-      ]
-    }]
-  }
-}
-```
-
-The launcher passes the effective sandbox to Codex in both `AGY_CODEX_SANDBOX` and `CODEX_EXECUTOR_SANDBOX`. The hook only intervenes in restricted macOS executor jobs. The doctor reports the operator setting in `checks.codex.apply_sandbox`. An unsandboxed apply job records `"sandbox": "danger-full-access"` in its launch response, final result and job ledger.
+Starting a GUI bundle such as Chrome in a restricted sandbox can abort in `_RegisterApplication` with `SIGABRT`. Keep browser and WebGL checks on the host and pass screenshots via `images`; a completed command that crashed adds `macos_sandbox_gui_app_crash` to the result's `warnings`. For a pre-launch block, merge the [GUI hook example](examples/codex/block-sandbox-gui-apps.py) into user-level `~/.codex/hooks.json` (codex-cli 0.172.0 needs one interactive approval). The hook only runs in restricted executor jobs; the mode arrives in `AGY_CODEX_SANDBOX` / `CODEX_EXECUTOR_SANDBOX`. The operator setting is reported in `checks.codex.apply_sandbox`.
 
 ### Run the launcher directly
 
@@ -212,7 +217,7 @@ printf '%s\n' 'List the main entry points.' | python3 scripts/execute.py --mode 
 | --- | --- |
 | Client cannot see the tools | Reopen the client and check `agy plugin list` for Option A or `agy mcp list` for Option B. For a manual registration, verify the absolute script path and that the client can launch `python3`. |
 | Codex fails to start or authenticate | Run the doctor with the server's environment. Set `AGY_CODEX_BIN` if the client has a different `PATH`. Check your Codex provider settings and, for a login-based configuration, `codex login status`. |
-| A quiet `get_codex_result` call returns `running` | The wait window expired (55 seconds by default, configurable via `AGY_CODEX_MAX_WAIT`). Continue polling the same ID. For live progress or a suspected stall, use `wait_seconds: 0` with `include_progress: true`. A response contains at most 20 recent events. |
+| A quiet `get_codex_result` call returns `running` | The wait window expired (55 seconds by default; configure `max_wait_seconds` in the user config file or `AGY_CODEX_MAX_WAIT`, then restart the client). Continue polling the same ID. For live progress or a suspected stall, use `wait_seconds: 0` with `include_progress: true`. A response contains at most 20 recent events. |
 | Client reconnects or loses the job ID | After an MCP restart or `agy --resume`, use the same state directory. Call `list_codex_jobs` and `get_codex_result` to recover the result and saved `session_id`. An unfinished record with a dead launcher is `interrupted`. Inspect partial edits before resuming remaining work. Only the owning server can cancel a running job. |
 | Job times out or is cancelled | Inspect the actual files and the latest result before asking Codex to finish the remaining work. Cancellation and timeouts can leave partial changes. |
 | Worktree, resume or image option fails | Check `codex exec --help`, `codex exec resume --help` and the doctor's feature results for the selected binary. Verify the Git working directory, saved session ID or local image path as appropriate. |

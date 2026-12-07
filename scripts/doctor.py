@@ -11,7 +11,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from execute import APPLY_SANDBOX, env_value
+from execute import APPLY_SANDBOX, config_path, env_value, resolve_max_wait
 
 
 def probe(*command):
@@ -71,6 +71,7 @@ def diagnose():
     agy = shutil.which("agy")
     agy_version = version(agy)
     registered = registration(agy)
+    wait_seconds, wait_source = resolve_max_wait()
     advice = []
     if not python_ok:
         advice.append("Select a Python 3.9+ interpreter for scripts/server.py.")
@@ -94,6 +95,8 @@ def diagnose():
                       "apply_sandbox": APPLY_SANDBOX},
             "credentials": auth,
             "agy": {"path": agy, "version": agy_version, "registration": registered},
+            "limits": {"max_wait_seconds": wait_seconds, "source": wait_source,
+                       "config": str(config_path())},
         },
         "advice": advice,
     }
@@ -111,6 +114,8 @@ def main():
         print("Core checks", "passed" if report["ok"] else "failed")
         print("Python", checks["python"]["version"])
         print("Apply sandbox", checks["codex"]["apply_sandbox"])
+        limits = checks["limits"]
+        print(f"Wait window {limits['max_wait_seconds']}s  ({limits['source']})")
         for name in ("codex", "agy"):
             tool = checks[name]
             print(f"{name} {tool['version'] or '(version unavailable)'}  {tool['path'] or '(not found)'}")
