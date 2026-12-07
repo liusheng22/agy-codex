@@ -223,8 +223,15 @@ class ServerTest(unittest.TestCase):
         ])
         for tool in tools:
             self.assertIs(tool["inputSchema"]["additionalProperties"], False)
+            annotations = tool["annotations"]
+            for key in ("readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint"):
+                self.assertIsInstance(annotations[key], bool)
             if tool["name"] == "start_codex":
                 self.assertNotIn("sandbox", tool["inputSchema"]["properties"])
+                self.assertIs(annotations["readOnlyHint"], False)
+                self.assertIs(annotations["destructiveHint"], True)
+            if tool["name"] in ("get_codex_result", "wait_codex_jobs", "list_codex_jobs"):
+                self.assertIs(annotations["readOnlyHint"], True)
             if tool["name"] in ("get_codex_result", "wait_codex_jobs"):
                 props = tool["inputSchema"]["properties"]
                 self.assertEqual(props["wait_seconds"], {

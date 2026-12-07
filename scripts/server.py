@@ -34,13 +34,16 @@ WAIT_SECONDS = {"type": "integer", "minimum": 0, "maximum": MAX_WAIT_SECONDS,
                 "default": DEFAULT_WAIT_SECONDS}
 
 
-def tool(name, description, properties, required=()):
-    return {
+def tool(name, description, properties, required=(), annotations=None):
+    entry = {
         "name": name,
         "description": description,
         "inputSchema": {"type": "object", "properties": properties,
                         "required": list(required), "additionalProperties": False},
     }
+    if annotations is not None:
+        entry["annotations"] = annotations
+    return entry
 
 
 STRING = {"type": "string", "minLength": 1, "pattern": r"\S"}
@@ -63,27 +66,57 @@ TOOLS = [
         "add_dirs": {**STRINGS, "description": "Additional directories for the sandbox."},
         "write_scope": {**STRINGS, "minItems": 1, "description": "Allowed file or directory paths for apply mode; checked for overlap on concurrent writes and audited on completion."},
         "allow_concurrent": {**FLAG, "description": "Allow concurrent writes to disjoint files in the same project."},
-    }, ("workdir", "task")),
+    }, ("workdir", "task"), {
+        "title": "Start Codex task",
+        "readOnlyHint": False,
+        "destructiveHint": True,
+        "idempotentHint": False,
+        "openWorldHint": True,
+    }),
     tool("get_codex_result", "Get a job result or wait for completion or progress after a cursor.", {
         "job_id": STRING,
         "wait_seconds": WAIT_SECONDS,
         "after_progress": {"type": "integer", "minimum": 0,
                            "description": "Last observed progress sequence number."},
         "include_progress": {**FLAG, "description": "Include detailed progress events and file lists while running."},
-    }, ("job_id",)),
+    }, ("job_id",), {
+        "title": "Get Codex result",
+        "readOnlyHint": True,
+        "destructiveHint": False,
+        "idempotentHint": True,
+        "openWorldHint": False,
+    }),
     tool("cancel_codex", "Stop a running job or return its existing final result.", {
         "job_id": STRING,
-    }, ("job_id",)),
+    }, ("job_id",), {
+        "title": "Cancel Codex job",
+        "readOnlyHint": False,
+        "destructiveHint": False,
+        "idempotentHint": True,
+        "openWorldHint": False,
+    }),
     tool("list_codex_jobs", "List known jobs, optionally filtered by status or project directory.", {
         "status": {"type": "string", "enum": ["all", "running", "finished"], "default": "all"},
         "workdir": {**STRING, "description": "Absolute path to the project directory."},
+    }, (), {
+        "title": "List Codex jobs",
+        "readOnlyHint": True,
+        "destructiveHint": False,
+        "idempotentHint": True,
+        "openWorldHint": False,
     }),
     tool("wait_codex_jobs", "Wait for any or all listed jobs to finish.", {
         "job_ids": {**STRINGS, "minItems": 1, "description": "Job IDs to wait for."},
         "wait_seconds": WAIT_SECONDS,
         "wait_all": {**FLAG, "description": "Wait until all listed jobs finish instead of waking on the first completion."},
         "include_progress": {**FLAG, "description": "Include detailed progress events and file lists for running jobs."},
-    }, ("job_ids",)),
+    }, ("job_ids",), {
+        "title": "Wait for Codex jobs",
+        "readOnlyHint": True,
+        "destructiveHint": False,
+        "idempotentHint": True,
+        "openWorldHint": False,
+    }),
 ]
 SCHEMAS = {entry["name"]: entry["inputSchema"] for entry in TOOLS}
 

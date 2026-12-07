@@ -4,6 +4,8 @@ English | [简体中文](README.zh-CN.md)
 
 <!-- mcp-name: io.github.liusheng22/agy-codex -->
 
+[![M8ven Score](https://m8ven.ai/badge/mcp/liusheng22/agy-codex-c698u2?v=02fabe1bdfcd6348ad0bb09f4fb0c70a)](https://m8ven.ai/mcp/liusheng22/agy-codex-c698u2?s=readme)
+
 > Codex is getting dumb but the quota is huge. Antigravity is great but the quota is never enough. Why choose? Run both.
 
 Once installed, you just ask in Antigravity as usual. The actual work is handed to Codex automatically: Codex burns its own quota, Antigravity keeps the asking and the acceptance, and both get the job done with Antigravity's quota lasting a lot longer.

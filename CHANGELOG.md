@@ -1,5 +1,10 @@
 # Changelog
 
+## v2.5.1
+
+- Added MCP tool annotations to all five tools (`title`, `readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`), so hosts can show accurate permission hints and directory checks pass.
+- README carries the M8ven Trust Index badge after publisher verification.
+
 ## v2.5.0
 
 - Published to PyPI as `agy-codex`, with the `agy-codex-mcp` console command. `pip install agy-codex` or `uvx agy-codex-mcp` runs the stdio server without cloning the repository; the native plugin install keeps using the bundled `scripts/` copy.

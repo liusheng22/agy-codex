@@ -2,6 +2,8 @@
 
 # AGY Codex
 
+[![M8ven Score](https://m8ven.ai/badge/mcp/liusheng22/agy-codex-c698u2?v=02fabe1bdfcd6348ad0bb09f4fb0c70a)](https://m8ven.ai/mcp/liusheng22/agy-codex-c698u2?s=readme)
+
 > Codex 降智但额度多，Antigravity 好用但额度不够。选谁呢？小孩子才做选择，成年人全都要！
 
 装上之后，你在 Antigravity 里正常提需求，实际干活儿执行的自动交给 Codex。用 Codex 的额度干活，用 Antigravity 提需求和验收，既把活儿干好又能让 Antigravity 额度超级耐用！
