@@ -4,7 +4,7 @@ English | [简体中文](README.zh-CN.md)
 
 <!-- mcp-name: io.github.liusheng22/agy-codex -->
 
-[![M8ven Score](https://m8ven.ai/badge/mcp/liusheng22/agy-codex-c698u2)](https://m8ven.ai/mcp/liusheng22/agy-codex-c698u2?s=readme)
+[![M8ven Score](https://m8ven.ai/badge/mcp/liusheng22/agy-codex)](https://m8ven.ai/mcp/liusheng22/agy-codex?s=readme)
 [![liusheng22/agy-codex MCP server](https://glama.ai/mcp/servers/liusheng22/agy-codex/badges/score.svg)](https://glama.ai/mcp/servers/liusheng22/agy-codex)
 
 > Codex is getting dumb but the quota is huge. Antigravity is great but the quota is never enough. Why choose? Run both.
@@ -17,7 +17,7 @@ Once installed, you just ask in Antigravity as usual. The actual work is handed 
 
 ## Why AGY Codex exists
 
-OpenAI removed the deprecated `codex mcp-server` command, and the one-shot Claude Code bridge `claude-code-mcp` is archived. [OpenAI removal](https://github.com/openai/codex/pull/42993) · [Archived bridge](https://github.com/steipete/claude-code-mcp)
+Antigravity is good at planning, research and acceptance. Long implementation runs are where it gets expensive, and some hard backend work is better done by Codex. AGY Codex connects the two: planning stays in Antigravity; implementation and read-only review run through the local Codex CLI, on its own quota.
 
 AGY Codex wraps `codex exec --json` as a local MCP service. A client can start a job, wait for one or several jobs, cancel a running job, and retrieve persisted results. Codex uses your existing provider and model configuration.
 

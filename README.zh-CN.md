@@ -2,7 +2,7 @@
 
 # AGY Codex
 
-[![M8ven Score](https://m8ven.ai/badge/mcp/liusheng22/agy-codex-c698u2)](https://m8ven.ai/mcp/liusheng22/agy-codex-c698u2?s=readme)
+[![M8ven Score](https://m8ven.ai/badge/mcp/liusheng22/agy-codex)](https://m8ven.ai/mcp/liusheng22/agy-codex?s=readme)
 [![liusheng22/agy-codex MCP server](https://glama.ai/mcp/servers/liusheng22/agy-codex/badges/score.svg)](https://glama.ai/mcp/servers/liusheng22/agy-codex)
 
 > Codex 降智但额度多，Antigravity 好用但额度不够。选谁呢？小孩子才做选择，成年人全都要！
@@ -15,7 +15,7 @@
 
 ## AGY Codex 为什么存在
 
-OpenAI 已移除弃用的 `codex mcp-server` 命令，曾为 Claude Code 提供单次调用的 `claude-code-mcp` 也已归档。[OpenAI 移除记录](https://github.com/openai/codex/pull/42993) · [已归档项目](https://github.com/steipete/claude-code-mcp)
+Antigravity 擅长规划、查资料和验收，但长任务吃额度；一些硬后端活，Codex 更稳。AGY Codex 把两头接起来：规划和验收留在 Antigravity，实施和只读审查交给本机 Codex，额度也分开算。
 
 AGY Codex 把 `codex exec --json` 封装为本地 MCP 服务。客户端可以创建任务、等待一个或多个任务、取消正在运行的任务，并查回持久化结果。Codex 沿用你已有的服务商和模型配置。
 
