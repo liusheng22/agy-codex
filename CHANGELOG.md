@@ -1,5 +1,13 @@
 # Changelog
 
+## v2.6.0
+
+- `mode: review` runs `codex exec review` against uncommitted changes, a base branch or a single commit, so git computes the diff and Codex only reviews it. `review_custom: true` sends free-form review instructions instead of a Git scope.
+- `task` is optional for Git-scoped reviews. A scoped review records the text as a description and returns `review_note` in the job event.
+- Windows: cancellation writes a cooperative cancel file and falls back to an absolute `taskkill /T /F`, verifies that the process tree actually stopped, and reports `cleanup_failed` when it cannot. CI adds a `windows-latest` runner.
+- Added the `agy-codex-doctor` console command. Doctor identifies the credential method (ChatGPT login, API key, workload identity, personal access token, Bedrock, auth file) without printing raw output, and detects `exec review` support.
+- README: coordination-first positioning, a "Code review with Codex" section, FAQ, and badges for mcpservers.org and mcprush.
+
 ## v2.5.1
 
 - Added MCP tool annotations to all five tools (`title`, `readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`), so hosts can show accurate permission hints and directory checks pass.
