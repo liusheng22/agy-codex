@@ -161,13 +161,27 @@ else:
         config.parent.mkdir(parents=True)
         config.write_text('{"max_wait_seconds": 120}', encoding="utf-8")
         self.env["AGY_CODEX_MAX_WAIT"] = "80"
+        self.env["CODEX_EXECUTOR_TIMEOUT"] = "1800"
         limits = self.run_doctor(1)["checks"]["limits"]
         self.assertEqual(limits["max_wait_seconds"], 120)
         self.assertIn("config.json", limits["source"])
+        self.assertEqual((limits["timeout_seconds"], limits["timeout_source"]), (1800, "CODEX_EXECUTOR_TIMEOUT"))
         config.unlink()
+        self.env["AGY_CODEX_TIMEOUT"] = "0"
         limits = self.run_doctor(1)["checks"]["limits"]
         self.assertEqual(limits["max_wait_seconds"], 80)
         self.assertEqual(limits["source"], "AGY_CODEX_MAX_WAIT")
+        self.assertEqual((limits["timeout_seconds"], limits["timeout_source"]), (0, "AGY_CODEX_TIMEOUT"))
+
+    def test_doctor_rejects_invalid_execution_timeout_with_working_codex(self):
+        codex = self.executable("fake-codex", 'print("1.0.0 --json --sandbox")')
+        self.env["AGY_CODEX_BIN"] = str(codex)
+        self.env["AGY_CODEX_TIMEOUT"] = self.private_value
+        report = self.run_doctor(1)
+        limits = report["checks"]["limits"]
+        self.assertIsNone(limits["timeout_seconds"])
+        self.assertEqual(limits["timeout_source"], "AGY_CODEX_TIMEOUT")
+        self.assertTrue(any("AGY_CODEX_TIMEOUT must be" in advice for advice in report["advice"]))
 
     def test_pypi_and_registry_metadata(self):
         manifest = json.loads((ROOT / "plugin.json").read_text(encoding="utf-8"))

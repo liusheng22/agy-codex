@@ -267,6 +267,40 @@ class ServerTest(unittest.TestCase):
         result = self.request("initialize", {"protocolVersion": "2025-03-26"})["result"]
         self.assertEqual(result["max_wait_seconds"], 70)
 
+    def test_execution_timeout_is_independent_of_poll_and_persists(self):
+        self.env["AGY_CODEX_TIMEOUT"] = "3"
+        self.restart_server()
+        launch = self.tool("start_codex", workdir=str(self.repo), task="limited")
+        job = launch["job_id"]
+        self.assertEqual((launch["timeout_seconds"], launch["timeout_source"]), (3, "AGY_CODEX_TIMEOUT"))
+        poll = self.snapshot(job, wait=1)
+        self.assertEqual(poll["status"], "running")
+        self.assertNotIn("timeout_seconds", poll)
+
+        pending = self.send("tools/call", {"name": "get_codex_result",
+                                          "arguments": {"job_id": job, "wait_seconds": 8}})
+        reply = self.receive(timeout=10)
+        self.assertEqual(reply["id"], pending)
+        final = self.tool_data(reply, expect_error=True)
+        self.assertEqual(final["status"], "timeout", final)
+        self.assertEqual((final["timeout_seconds"], final["timeout_source"]), (3, "AGY_CODEX_TIMEOUT"))
+        self.assertTrue(final["session_id"])
+        self.assertIn("session_id", final["error"])
+
+        self.restart_server()
+        self.assertEqual(self.snapshot(job, expect_error=True), final)
+
+    def test_explicit_timeout_overrides_invalid_environment_default(self):
+        self.env["CODEX_EXECUTOR_TIMEOUT"] = "invalid"
+        self.restart_server()
+        failed = self.tool("start_codex", workdir=str(self.repo), task="invalid", expect_error=True)
+        self.assertIn("CODEX_EXECUTOR_TIMEOUT must be", failed["error"])
+        self.assertEqual(self.tool("list_codex_jobs")["jobs"], [])
+
+        launch = self.tool("start_codex", workdir=str(self.repo), task="override", timeout=0)
+        self.assertEqual((launch["timeout_seconds"], launch["timeout_source"]), (0, "timeout"))
+        self.finish(launch["job_id"], "override")
+
     def test_operator_sandbox_in_responses_and_ledger(self):
         self.env["AGY_CODEX_APPLY_SANDBOX"] = "danger-full-access"
         self.restart_server()
@@ -481,6 +515,7 @@ class ServerTest(unittest.TestCase):
                            session_id=session, **selection)
         job = launch["job_id"]
         self.assertEqual(launch, {"job_id": job, "status": "running", **selection,
+                                  "timeout_seconds": 0, "timeout_source": "default",
                                   "session_id": session, "elapsed_seconds": launch["elapsed_seconds"]})
         pending = self.send("tools/call", {"name": "get_codex_result", "arguments": {"job_id": job}})
         (self.root / "quiet.burst").touch()
@@ -510,6 +545,7 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(reply["id"], pending)
         terminal = self.tool_data(reply)
         self.assertEqual(terminal, {"job_id": job, **selection, "status": "completed", "summary": "quiet",
+                                    "timeout_seconds": 0, "timeout_source": "default",
                                     "session_id": session, "elapsed_seconds": terminal["elapsed_seconds"],
                                     "files_changed": [str(self.repo / name) for name in files]})
         detail = self.snapshot(job, include_progress=True)
@@ -716,9 +752,11 @@ class ServerTest(unittest.TestCase):
         first = self.start("direct", mode="apply")
         failed = self.tool("start_codex", expect_error=True, workdir=str(self.repo) + os.sep + ".",
                            task="blocked", mode="apply")
-        self.assertIn(first, str(failed))
+        self.assertEqual(failed["blocking_job_id"], first)
+        self.assertEqual(failed["reason"], "blocking_job_unscoped")
         self.assertIn("worktree", failed["error"])
-        self.assertIn("allow_concurrent", failed["error"])
+        self.assertIn("when starting each job", failed["error"])
+        self.assertNotIn("allow_concurrent:true", failed["error"])
         isolated = self.start("isolated", mode="apply", worktree=True)
         forced = self.start("concurrent", mode="apply", allow_concurrent=True)
         self.assertIn("--worktree", self.mock_invocation("isolated")["argv"])
@@ -766,17 +804,54 @@ class ServerTest(unittest.TestCase):
             failure = self.tool("start_codex", expect_error=True, workdir=str(self.repo),
                                 task="conflict", **kwargs, **args)
             self.assertIn(peer, failure["error"])
+            self.assertEqual(failure["blocking_job_id"], peer)
+            self.assertEqual(failure["reason"], "write_scope_overlap" if scope else "write_scope_required")
             self.assertIn("write_scope", failure["error"])
             if scope:
                 self.assertIn(str(self.repo / scope[0]), failure["error"])
         other = self.start("different", write_scope=["src/ab"], **args)
+        failure = self.tool("start_codex", expect_error=True, workdir=str(self.repo), mode="apply",
+                            task="overlaps-second-peer", write_scope=["src/ab/deeper"])
+        self.assertEqual(failure["blocking_job_id"], other)
+        self.assertEqual(failure["reason"], "write_scope_overlap")
         for job, task in ((other, "different"), (peer, "peer")):
             self.assertIs(self.finish(job, task)["files_changed_shared_workdir"], True)
         unscoped = self.start("unscoped", mode="apply")
         failure = self.tool("start_codex", expect_error=True, workdir=str(self.repo),
                             task="partial", write_scope=["new"], **args)
-        self.assertIn(unscoped, failure["error"])
+        self.assertEqual(failure["blocking_job_id"], unscoped)
+        self.assertEqual(failure["reason"], "blocking_job_unscoped")
         self.assertNotIn("files_changed_shared_workdir", self.finish(unscoped, "unscoped"))
+
+    def test_git_subdirectories_share_concurrency_checks(self):
+        make_repo(self.repo)
+        left = self.repo / "left"
+        right = self.repo / "right"
+        left.mkdir()
+        right.mkdir()
+        peer = self.start("first-subdirectory", workdir=str(left), mode="apply", write_scope=["src"])
+        failure = self.tool("start_codex", expect_error=True, workdir=str(self.repo), mode="apply",
+                            task="root-overlap", write_scope=["left/src/file"], allow_concurrent=True)
+        self.assertEqual(failure["blocking_job_id"], peer)
+        self.assertEqual(failure["reason"], "write_scope_overlap")
+
+        request = {"workdir": str(right), "mode": "apply", "write_scope": ["src"]}
+        failure = self.tool("start_codex", expect_error=True, task="second-subdirectory", **request)
+        self.assertEqual(failure["blocking_job_id"], peer)
+        self.assertEqual(failure["reason"], "concurrent_write_requires_opt_in")
+        other = self.start("second-subdirectory", allow_concurrent=True, **request)
+        for job, task in ((peer, "first-subdirectory"), (other, "second-subdirectory")):
+            self.assertIs(self.finish(job, task)["files_changed_shared_workdir"], True)
+
+    def test_separate_git_worktree_has_independent_concurrency_checks(self):
+        make_repo(self.repo)
+        tree = self.repo / "separate"
+        subprocess.run(["git", "worktree", "add", "--detach", str(tree)], cwd=self.repo,
+                       capture_output=True, check=True)
+        peer = self.start("primary-tree", mode="apply")
+        other = self.start("separate-tree", workdir=str(tree), mode="apply")
+        self.assertNotIn("files_changed_shared_workdir", self.finish(other, "separate-tree"))
+        self.assertNotIn("files_changed_shared_workdir", self.finish(peer, "primary-tree"))
 
     def test_scope_audit_for_shell_writes(self):
         for task, edits in (("inside", ["src/a/file"]), ("outside", ["src/a/file", "src/ab/file"])):

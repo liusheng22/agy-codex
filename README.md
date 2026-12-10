@@ -155,10 +155,12 @@ For a screenshot review, add `"images":["/absolute/path/to/checkout.png"]` and n
 | --- | --- |
 | Independent reviews | Start multiple `mode: "read"` jobs on the same `workdir`. Each can run alongside an apply job. Pass their IDs together to `wait_codex_jobs`. |
 | Independent Git changes | Use a repository with at least one commit. Set `mode: "apply"` and `worktree: true` for each job. Review each returned `worktree_path` before integration. If several trees appear and events cannot identify the job's tree, inspect the worktrees manually. |
-| In-place edits | Set `allow_concurrent: true` and give each job disjoint `write_scope` paths, including generated files and test outputs. If one writer declares a scope, all concurrent writers must declare one. Unscoped jobs retain the previous opt-in behavior. A Git checkout with a HEAD commit returns an advisory to use worktrees. |
+| In-place edits | Give every writer disjoint `write_scope` paths before starting the first job. Include generated files and test outputs. Set `allow_concurrent: true` on each additional launch. If a running writer has no declared scope, wait for it to finish or use a separate Git worktree. Jobs that all omit a scope retain the previous opt-in behavior. |
 | One task with independent parts | If the local Codex configuration supports native subagents, ask one Codex job to delegate specific parts and verify the combined result. The MCP client tracks the parent job. |
 
-The concurrency guard is local to one MCP server. A given `session_id` can only have one active job on that server, including read-only jobs. Wait for the current turn to finish before resuming it.
+The concurrency guard is local to one MCP server and treats subdirectories of a Git worktree as the same checkout. A given `session_id` can only have one active job on that server, including read-only jobs. Wait for the current turn to finish before resuming it.
+
+When the concurrency guard rejects a write, the response includes `blocking_job_id` and `reason`. An opt-in or missing-scope error can be retried with the requested parameters. If the active job lacks a scope or its scope overlaps yours, wait, use a separate Git worktree, or choose a genuinely disjoint scope where possible.
 
 ## Controlling host token usage
 
@@ -200,7 +202,7 @@ Use the installation diagnostic to check review support. If your Codex CLI lacks
 | `mode` | `read` (default) and `review` use `read-only`. `apply` defaults to `workspace-write`. |
 | `review_base`, `review_commit`, `review_custom` | Choose at most one with `mode: "review"`. Omit all three for uncommitted changes. See [code review](#code-review-with-codex). |
 | `model`, `effort`, `profile` | Override the model ID, reasoning effort or local Codex profile. The launcher accepts `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` and `ultra` for effort. Choose a value supported by the selected model and provider. |
-| `timeout` | Total execution time in seconds, a nonnegative integer. `0` means unlimited. |
+| `timeout` | Execution limit in seconds, a nonnegative integer. Omit it to inherit the server default. Pass `0` for an unlimited job. |
 | `session_id`, `ephemeral` | Supply a saved Codex session ID with `read` or `apply` to continue that session. New sessions are persistent by default. Set `ephemeral: true` for a one-off task. |
 | `images` | List of local image paths to attach in `read` or `apply` mode. |
 | `worktree` | `true` runs a `read` or `apply` task in a managed Git worktree. Default `false`. Mutually exclusive with `ephemeral: true`. |
@@ -234,7 +236,7 @@ Set the wait window in the user config file and restart the client (start a new 
 {"max_wait_seconds": 100}
 ```
 
-After changing it, run `python3 scripts/doctor.py`; the `Wait window` line shows the effective value and its source. If a tool call asks for more than the limit, the error also points to this setting.
+Run the [installation diagnostic](#verify-the-installation) in the server's environment to see the polling window and default execution limit. Job start and terminal responses report the effective limit in `timeout_seconds` and its origin in `timeout_source`.
 
 When the model, effort or profile is omitted at both levels, Codex uses its own settings. With manual agy registration, place each `--env` before the server name. Replace the binary path with the output of `command -v codex` on your machine.
 
@@ -280,7 +282,8 @@ No, it is the opposite direction. Those plugins let Codex ask Antigravity for a 
 | Codex fails to start or authenticate | Run the doctor with the server's environment. Set `AGY_CODEX_BIN` if the client has a different `PATH`. Check your Codex provider settings and, for a login-based configuration, `codex login status`. |
 | A quiet `get_codex_result` call returns `running` | The wait window expired (55 seconds by default; configure `max_wait_seconds` in the user config file or `AGY_CODEX_MAX_WAIT`, then restart the client). Continue polling the same ID. For live progress or a suspected stall, use `wait_seconds: 0` with `include_progress: true`. A response contains at most 20 recent events. |
 | Client reconnects or loses the job ID | After an MCP restart or `agy --resume`, use the same state directory. Call `list_codex_jobs` and `get_codex_result` to recover the result and saved `session_id`. An unfinished record with a dead launcher is `interrupted`. Inspect partial edits before resuming remaining work. Only the owning server can cancel a running job. |
-| Job times out or is cancelled | Inspect the actual files and the latest result before asking Codex to finish the remaining work. Cancellation and timeouts can leave partial changes. |
+| Job returns `timeout` | The job reached its execution limit. Inspect partial edits and check `timeout_seconds` and `timeout_source`. To continue, start a new job with the saved `session_id`, the effective workdir and a suitable `timeout`. |
+| Job is cancelled | Inspect the actual files and the latest result before asking Codex to finish the remaining work. |
 | Worktree, resume or image option fails | Check `codex exec --help`, `codex exec resume --help` and the doctor's feature results for the selected binary. Verify the Git working directory, saved session ID or local image path as appropriate. |
 
 Each ledger stores a task preview of up to 120 characters, session updates and the terminal result. The server keeps the most recent 100 finished records. To recover jobs saved under the old default, set `AGY_CODEX_STATE_DIR` to that existing jobs directory.

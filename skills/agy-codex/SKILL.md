@@ -17,20 +17,20 @@ Only the operator sets `AGY_CODEX_APPLY_SANDBOX` in the executor environment. Wh
 
 - Run independent `read` jobs in parallel in the same directory. Read jobs have no concurrency limit.
 - For independent Git edits, use `worktree: true`. Inspect each returned `worktree_path` before integrating and testing the changes together.
-- For concurrent in-place `apply` jobs, pass `allow_concurrent: true` and assign disjoint `write_scope` lists. Include generated outputs. If any writer declares a scope, every concurrent writer must declare one.
+- For concurrent in-place `apply` jobs, plan disjoint `write_scope` lists for every writer before starting the first. Include generated outputs and pass `allow_concurrent: true` on concurrent launches. If a running writer has no declared scope, wait or use a separate Git worktree.
 - A single Codex task can use native subagents if its environment supports them. Specify independent scopes and have the parent Codex session collect, integrate and verify their work.
 
 ## Start, monitor and recover
 
-Call `start_codex` with an absolute `workdir` and the chosen `mode`. Supply a self-contained `task` for `read`, `apply` or `review_custom: true`. For Git-scoped reviews, omit `task` and use `mode: review` for uncommitted changes, `review_base` for a base branch or `review_commit` for a single commit. To send custom review instructions, use `review_custom: true` and describe the scope in `task`. Pass `model`, `effort`, `profile` and `timeout` when specified. Use `add_dirs` for additional directories the task needs. Keep the returned `job_id`. Sessions persist by default. Use `ephemeral: true` for a one-off job, or `worktree: true` for a separate worktree in `read` or `apply`.
+Call `start_codex` with an absolute `workdir` and the chosen `mode`. Supply a self-contained `task` for `read`, `apply` or `review_custom: true`. For Git-scoped reviews, omit `task` and use `mode: review` for uncommitted changes, `review_base` for a base branch or `review_commit` for a single commit. To send custom review instructions, use `review_custom: true` and describe the scope in `task`. Pass `model`, `effort`, `profile` and `timeout` when specified. Omitting `timeout` inherits the configured execution limit. Use `add_dirs` for additional directories the task needs. Keep the returned `job_id`. Sessions persist by default. Use `ephemeral: true` for a one-off job, or `worktree: true` for a separate worktree in `read` or `apply`.
 
-Call `get_codex_result` with only `job_id`; repeat if still running. The wait window defaults to 55 seconds and is configurable through `max_wait_seconds` in the agy-codex config file or `AGY_CODEX_MAX_WAIT`, then a client restart. Intermediate commands do not wake the host model.
+Call `get_codex_result` with only `job_id` and repeat while it reports `running`. The polling window defaults to 55 seconds. Configure it with `max_wait_seconds` or `AGY_CODEX_MAX_WAIT`, then restart the client. A job's execution limit comes from `start_codex.timeout` or the server environment.
 
 For parallel jobs, prefer one `wait_codex_jobs` call with their `job_ids`. It wakes on the first completion. Continue with `running_job_ids`, or pass `wait_all: true` to wait for all jobs within the window.
 
 Only for an explicit live update or a suspected stall, pass `wait_seconds: 0` with `include_progress: true` or an `after_progress` cursor. For incremental events, start at 0 and advance to `last_progress.seq`.
 
-After `/compact`, an MCP restart or `agy --resume`, use `list_codex_jobs` and `get_codex_result` to recover the job from its persisted `<job_id>.jsonl` record. Check the finished result or `interrupted` status, inspect partial work, then use the saved `session_id` to resume remaining work. `AGY_CODEX_STATE_DIR` selects the ledger directory.
+After `/compact`, an MCP restart or `agy --resume`, use `list_codex_jobs` and `get_codex_result` to recover the job from its persisted `<job_id>.jsonl` record. If the result is `timeout` or `interrupted`, inspect partial work. Submit a new job with the saved `session_id`, effective workdir and remaining task. Set a suitable `timeout` when needed. `AGY_CODEX_STATE_DIR` selects the ledger directory.
 
 Use `cancel_codex` when the user stops the task or continued execution would compound a known mistake. Confirm the final status and inspect partial edits.
 

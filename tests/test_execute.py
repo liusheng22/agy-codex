@@ -1,4 +1,5 @@
 import importlib.util
+import itertools
 import json
 import os
 import signal
@@ -183,7 +184,7 @@ class ExecuteTests(unittest.TestCase):
             with self.subTest(primary=primary):
                 if primary is not None:
                     self.env["AGY_CODEX_TIMEOUT"] = primary
-                self.assertIn("AGY_CODEX_TIMEOUT", self.invoke(expected=2)[1])
+                self.assertIn("CODEX_EXECUTOR_TIMEOUT", self.invoke(expected=2)[1])
         self.spec(events=[COMPLETED])
         self.env["AGY_CODEX_TIMEOUT"] = "0"
         self.assertEqual(self.invoke()[0][-1]["status"], "completed")
@@ -299,6 +300,8 @@ class ExecuteTests(unittest.TestCase):
         self.assertEqual(result["status"], "timeout")
         self.assertEqual(result["worktree_path"], str(tree))
         self.assertEqual(result["files_changed"], [str(tree / "partial.txt")])
+        self.assertEqual((result["timeout_seconds"], result["timeout_source"]), (1, "timeout"))
+        self.assertIn("已写入", result["error"])
 
     def test_multiple_new_worktrees_require_unique_evidence(self):
         make_repo(self.workdir, {"tracked": "present"})
@@ -494,7 +497,7 @@ class ExecuteTests(unittest.TestCase):
         for value in ("-3", "nope"):
             with self.subTest(timeout=value):
                 self.env["AGY_CODEX_TIMEOUT"] = value
-                self.assertIn("非负整数", self.invoke(expected=2)[1])
+                self.assertIn("AGY_CODEX_TIMEOUT must be a non-negative integer", self.invoke(expected=2)[1])
         self.spec(events=[COMPLETED])
         self.assertEqual(self.invoke("--timeout", "0")[0][-1]["status"], "completed")
         self.assertIn("不能为空", self.invoke("--timeout", "0", "--session-id", " ", expected=2)[1])
@@ -524,10 +527,34 @@ class ExecuteTests(unittest.TestCase):
 
     @unittest.skipUnless(os.name == "posix", "POSIX process group")
     def test_timeout_delivers_term(self):
+        self.env["AGY_CODEX_TIMEOUT"] = "1"
         self.spec(events=[{"type": "thread.started", "thread_id": "s"}], block=True)
-        result = self.invoke("--timeout", "1", expected=1)[0][-1]
+        result = self.invoke(expected=1)[0][-1]
         self.assertEqual((result["status"], result["session_id"]), ("timeout", "s"))
+        self.assertEqual((result["timeout_seconds"], result["timeout_source"]), (1, "AGY_CODEX_TIMEOUT"))
+        self.assertIn("session_id", result["error"])
         self.assertTrue((self.workdir / "terminated").exists())
+
+    @unittest.skipUnless(os.name == "posix", "POSIX process group")
+    def test_macos_group_signal_retries_after_zombie_group(self):
+        for signal_received in (False, True):
+            with self.subTest(signal_received=signal_received):
+                child = mock.Mock(pid=123)
+                outcomes = [PermissionError(), ProcessLookupError()]
+                signals = [signal.SIGTERM, signal.SIGTERM]
+                if signal_received:
+                    outcomes.insert(0, None)
+                    signals = [signal.SIGTERM, 0, 0]
+                # A real clock lets the deadline end the loop; a frozen one would hang
+                # this test if the loop ever stopped raising.
+                clock = itertools.count(1, 0.6)
+                with mock.patch.object(sys, "platform", "darwin"), \
+                        mock.patch.object(os, "killpg", side_effect=outcomes) as killpg, \
+                        mock.patch.object(time, "sleep"), \
+                        mock.patch.object(time, "monotonic", side_effect=lambda: next(clock)):
+                    execute.stop_child(child)
+                self.assertEqual(killpg.call_args_list, [mock.call(child.pid, sig) for sig in signals])
+                child.wait.assert_called_once_with()
 
     @unittest.skipUnless(os.name == "posix", "POSIX process group")
     def test_cancel_kills_resistant_descendant(self):

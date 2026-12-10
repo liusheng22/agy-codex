@@ -19,13 +19,15 @@ from pathlib import Path
 try:  # Installed as the agy_codex package
     from .execute import (APPLY_SANDBOX, DEFAULT_EFFORT, DEFAULT_MODEL, DEFAULT_PROFILE, EFFORTS,
                           SANDBOX, WINDOWS_CANCEL_FILE, WindowsProcessCleanupError, config_path,
-                          env_value, git_head, git_root, resolve_max_wait, review_selection, stop_child)
+                          env_value, git_head, git_root, invalid_timeout_message, resolve_execution_timeout,
+                          resolve_max_wait, review_selection, stop_child)
     from .ledger import Ledger, StoredJob, utc_now
     from .version import VERSION
 except ImportError:  # Executed directly as scripts/server.py
     from execute import (APPLY_SANDBOX, DEFAULT_EFFORT, DEFAULT_MODEL, DEFAULT_PROFILE, EFFORTS,
                          SANDBOX, WINDOWS_CANCEL_FILE, WindowsProcessCleanupError, config_path,
-                         env_value, git_head, git_root, resolve_max_wait, review_selection, stop_child)
+                         env_value, git_head, git_root, invalid_timeout_message, resolve_execution_timeout,
+                         resolve_max_wait, review_selection, stop_child)
     from ledger import Ledger, StoredJob, utc_now
     from version import VERSION
 
@@ -64,14 +66,15 @@ TOOLS = [
         "effort": {"type": "string", "enum": list(EFFORTS)},
         "profile": STRING,
         "timeout": {"type": "integer", "minimum": 0,
-                    "description": "Execution timeout in seconds, or zero for no limit."},
+                    "description": "Codex execution limit in seconds. Omit to use the server setting. "
+                                   "Set zero for no execution limit."},
         "session_id": {**STRING, "description": "Resume this existing Codex session."},
         "ephemeral": {**FLAG, "description": "Run without persisting a new session."},
         "images": {**STRINGS, "description": "Image paths to attach to the prompt."},
         "worktree": {**FLAG, "description": "Run in a separate Git worktree."},
         "add_dirs": {**STRINGS, "description": "Additional directories for the sandbox."},
         "write_scope": {**STRINGS, "minItems": 1, "description": "Allowed file or directory paths for apply mode; checked for overlap on concurrent writes and audited on completion."},
-        "allow_concurrent": {**FLAG, "description": "Allow concurrent writes to disjoint files in the same project."},
+        "allow_concurrent": {**FLAG, "description": "Opt in to in-place writes while other jobs in the same working tree are active. Give each job a disjoint write_scope when starting it."},
     }, ("workdir",), {
         "title": "Start Codex task",
         "readOnlyHint": False,
@@ -182,9 +185,17 @@ def paths_overlap(a, b):
     return a == b or a in b.parents or b in a.parents
 
 
+class ConcurrentWriteError(ValueError):
+    def __init__(self, job_id, reason, message):
+        super().__init__(message)
+        self.job_id = job_id
+        self.reason = reason
+
+
 class Job:
-    def __init__(self, workdir, task, selection, session_id, worktree, write_scope, argv):
+    def __init__(self, workdir, task, selection, session_id, worktree, write_scope, argv, write_root):
         self.workdir = workdir
+        self.write_root = write_root
         self.task_preview = task.strip()[:120]
         self.selection = selection
         self.requested_session = self.session_id = session_id
@@ -464,6 +475,10 @@ def start_codex(workdir, task=None, mode="read", model=DEFAULT_MODEL, effort=DEF
             argv.append(f"--{key}={value}")
     if session_id is not None:
         argv.append(f"--session-id={session_id}")
+    effective_timeout, timeout_source = resolve_execution_timeout(timeout)
+    if effective_timeout is None:
+        raise ValueError(invalid_timeout_message(timeout_source))
+    selection.update(timeout_seconds=effective_timeout, timeout_source=timeout_source)
     if timeout is not None:
         argv.extend(["--timeout", str(timeout)])
     if ephemeral:
@@ -490,7 +505,13 @@ def start_codex(workdir, task=None, mode="read", model=DEFAULT_MODEL, effort=DEF
             if not any(entry.is_relative_to(root) for root in roots):
                 raise ValueError(f"write_scope path is outside workdir and add_dirs: {entry}")
 
-    warn_git = mode == "apply" and allow_concurrent and not worktree and git_head(path)
+    write_root = None
+    if mode == "apply" and not worktree:
+        try:
+            write_root = (git_root(path) or path).resolve()
+        except OSError:
+            write_root = path
+    warn_git = write_root is not None and allow_concurrent and git_head(path)
     with jobs_lock:
         peers = []
         for job in jobs.values():
@@ -499,21 +520,39 @@ def start_codex(workdir, task=None, mode="read", model=DEFAULT_MODEL, effort=DEF
             if session_id is not None and session_id in (job.requested_session, job.session_id):
                 raise ValueError(f"Session {session_id} is in use by job {job.job_id}. "
                                  "Wait for it to finish or use cancel_codex.")
-            if (mode == "apply" and not worktree and job.workdir == path
-                    and job.selection["mode"] == "apply" and not job.worktree):
-                if not allow_concurrent:
-                    raise ValueError(f"Job {job.job_id} is writing to this project. Use worktree:true "
-                                     "or allow_concurrent:true with disjoint write_scope, "
-                                     "or use cancel_codex or wait for completion.")
-                if bool(scope) != bool(job.write_scope):
-                    raise ValueError(f"Conflict with job {job.job_id}: both concurrent in-place jobs "
-                                     "must declare disjoint write_scope or use worktree:true.")
-                for entry in scope:
-                    for other in job.write_scope:
-                        if paths_overlap(entry, other):
-                            raise ValueError(f"write_scope {entry} overlaps {other} of job {job.job_id}.")
-                peers.append(job)
-        job = Job(path, task, selection, session_id, worktree, scope, argv)
+            if write_root is None or write_root != job.write_root:
+                continue
+            if not job.write_scope and (scope or not allow_concurrent):
+                raise ConcurrentWriteError(
+                    job.job_id, "blocking_job_unscoped",
+                    f"Job {job.job_id} started an in-place write without write_scope. "
+                    "Wait for it to finish, use cancel_codex, or use worktree:true. "
+                    "For scoped in-place concurrency, declare disjoint write_scope when starting each job.",
+                )
+            if job.write_scope and not scope:
+                raise ConcurrentWriteError(
+                    job.job_id, "write_scope_required",
+                    f"Job {job.job_id} is writing to this project with write_scope. "
+                    "Pass allow_concurrent:true with a disjoint write_scope, use worktree:true, "
+                    "or wait for the active job to finish.",
+                )
+            for entry in scope:
+                for other in job.write_scope:
+                    if paths_overlap(entry, other):
+                        raise ConcurrentWriteError(
+                            job.job_id, "write_scope_overlap",
+                            f"write_scope {entry} overlaps {other} of job {job.job_id}. "
+                            "Use a disjoint write_scope, use worktree:true, or wait for the active job to finish.",
+                        )
+            peers.append(job)
+        if peers and not allow_concurrent:
+            job_id = peers[0].job_id
+            raise ConcurrentWriteError(
+                job_id, "concurrent_write_requires_opt_in",
+                f"Job {job_id} is writing to this project. Pass allow_concurrent:true to use the "
+                "disjoint write_scope, use worktree:true, or wait for the active job to finish.",
+            )
+        job = Job(path, task, selection, session_id, worktree, scope, argv, write_root)
         for peer in peers:
             peer.shared_workdir_write = job.shared_workdir_write = True
         jobs[job.job_id] = job
@@ -677,6 +716,9 @@ def dispatch(method, params, poll=blocking_poll):
             if data is None:
                 return None  # The long-poll scheduler owns this response.
             return tool_result(data, False if name == "cancel_codex" and not data.get("cleanup_failed") else None)
+        except ConcurrentWriteError as exc:
+            return tool_result({"status": "failed", "error": str(exc), "blocking_job_id": exc.job_id,
+                                "reason": exc.reason})
         except (OSError, TypeError, ValueError) as exc:
             return tool_result({"status": "failed", "error": str(exc)})
     raise KeyError(method)

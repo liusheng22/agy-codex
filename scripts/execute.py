@@ -17,13 +17,18 @@ from itertools import chain
 from pathlib import Path
 
 
-def env_value(suffix, default=""):
-    """Return the primary setting or its legacy alias, skipping blank values."""
+def env_setting(suffix, default=""):
+    """Return a setting and its source, skipping blank values."""
     for prefix in ("AGY_CODEX_", "CODEX_EXECUTOR_"):
-        value = os.getenv(prefix + suffix)
+        name = prefix + suffix
+        value = os.getenv(name)
         if value is not None and value.strip():
-            return value
-    return default
+            return value, name
+    return default, "default"
+
+
+def env_value(suffix, default=""):
+    return env_setting(suffix, default)[0]
 
 
 def supports_review(codex, *, workdir=None, ephemeral=False):
@@ -128,7 +133,6 @@ def resolve_max_wait():
 DEFAULT_MODEL = env_value("MODEL", None)
 DEFAULT_EFFORT = env_value("EFFORT", None)
 DEFAULT_PROFILE = env_value("PROFILE", None)
-DEFAULT_TIMEOUT = env_value("TIMEOUT", "0")
 EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra")
 
 
@@ -532,11 +536,21 @@ def stop_child(child):
     if os.name == "nt":
         return stop_windows_tree(child)
     try:
-        os.killpg(child.pid, signal.SIGTERM)
         deadline = time.monotonic() + 1.5
-        while time.monotonic() < deadline:
+        group_signal = signal.SIGTERM
+        while True:
             child.poll()  # Reap the leader even if a grandchild remains.
-            os.killpg(child.pid, 0)
+            try:
+                os.killpg(child.pid, group_signal)
+            except PermissionError:
+                if sys.platform != "darwin":
+                    raise
+                # On macOS a group can contain only zombies between poll() and killpg().
+                # Retry after reaping. A real permission error still fails at SIGKILL.
+            else:
+                group_signal = 0
+            if time.monotonic() >= deadline:
+                break
             time.sleep(0.05)
         os.killpg(child.pid, signal.SIGKILL)
     except ProcessLookupError:
@@ -616,7 +630,23 @@ def timeout_seconds(value):
             return timeout
     except ValueError:
         pass
-    raise argparse.ArgumentTypeError("--timeout / AGY_CODEX_TIMEOUT 必须是非负整数。")
+    raise argparse.ArgumentTypeError("--timeout 必须是非负整数。")
+
+
+def resolve_execution_timeout(timeout=None):
+    """Return the effective seconds, or None for an invalid environment setting."""
+    if timeout is not None:
+        return timeout, "timeout"
+    value, source = env_setting("TIMEOUT", "0")
+    try:
+        return timeout_seconds(value), source
+    except argparse.ArgumentTypeError:
+        return None, source
+
+
+def invalid_timeout_message(source):
+    return (f"{source} must be a non-negative integer number of seconds. "
+            "Set timeout explicitly to override it for this job.")
 
 
 def main():
@@ -626,7 +656,7 @@ def main():
     parser.add_argument("--model", default=DEFAULT_MODEL)
     parser.add_argument("--effort", choices=EFFORTS, default=DEFAULT_EFFORT)
     parser.add_argument("--profile", default=DEFAULT_PROFILE)
-    parser.add_argument("--timeout", type=timeout_seconds, default=DEFAULT_TIMEOUT,
+    parser.add_argument("--timeout", type=timeout_seconds,
                         help="任务时限，单位秒，0 表示不限时。")
     parser.add_argument("--stream", action="store_true", help="执行期间逐行输出进展 JSON。")
     parser.add_argument("--session-id", help="续接已有 Codex 会话。")
@@ -644,6 +674,9 @@ def main():
     review_scope.add_argument("--review-custom", action="store_true",
                               help="使用标准输入中的任务作为自定义审查提示。")
     args = parser.parse_args()
+    args.timeout, timeout_source = resolve_execution_timeout(args.timeout)
+    if args.timeout is None:
+        parser.error(invalid_timeout_message(timeout_source))
     if args.worktree and args.ephemeral:
         parser.error("--worktree cannot be combined with --ephemeral.")
     if not args.review and (args.review_base is not None or args.review_commit is not None or args.review_custom):
@@ -778,6 +811,15 @@ def main():
         selection.update(metadata)
         if cleanup_error:
             return emit("failed", **selection, cleanup_failed=True, error=cleanup_error)
+        if status == "timeout":
+            error = f"Codex 达到 {args.timeout} 秒执行时限（{timeout_source}），任务已停止。"
+            if args.mode == "apply":
+                error += "请先检查已写入的改动。"
+            if selection.get("session_id") and not args.ephemeral and not args.review:
+                error += "可使用 session_id 续接任务，并设置更长的 timeout。"
+            else:
+                error += "可设置更长的 timeout 后重新发起任务。"
+            return emit(status, **selection, timeout_seconds=args.timeout, timeout_source=timeout_source, error=error)
         if status:
             return emit(status, **selection, error="Codex 已停止，请先检查项目中可能存在的部分修改。")
         if code == 0 and completed:

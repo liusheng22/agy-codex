@@ -1,5 +1,13 @@
 # Changelog
 
+## v2.7.0
+
+- Execution limits are resolved per job: `start_codex.timeout` wins, otherwise `AGY_CODEX_TIMEOUT` or `CODEX_EXECUTOR_TIMEOUT`. An invalid value now fails fast and names the variable instead of raising later during execution.
+- Start and terminal responses report `timeout_seconds` and `timeout_source`. A timeout error states the limit and its source, reminds `apply` jobs to inspect partial edits, and points to `session_id` for resuming.
+- The concurrency guard compares Git worktree roots, so two subdirectories of one checkout can no longer run in-place writes in parallel. Rejections return `blocking_job_id` and a machine-readable `reason` (`blocking_job_unscoped`, `write_scope_required`, `write_scope_overlap`, `concurrent_write_requires_opt_in`).
+- macOS: stopping a process group that only holds zombies retries instead of raising `PermissionError`.
+- `agy-codex-doctor` reports the default execution limit and fails when the configured value is invalid.
+
 ## v2.6.2
 
 - Package summary: `pyproject.toml` description now matches the coordination-first positioning used by the README and the MCP Registry. PyPI and directory listings read this field. No code changes.

@@ -153,10 +153,12 @@ agy
 | --- | --- |
 | 独立只读审查 | 对同一 `workdir` 启动多个 `mode: "read"` 任务，也可以与实施任务同时运行。将这些编号一起传给 `wait_codex_jobs`。 |
 | 独立修改 Git 项目 | 在至少有一次提交的仓库中，为每个任务设置 `mode: "apply"` 和 `worktree: true`。按返回的 `worktree_path` 核对改动，再合入目标分支。如果同时出现多个工作树且事件无法确认归属，需手工核对。 |
-| 在原目录修改 | 使用 `allow_concurrent: true`，为各任务分配互不重叠的 `write_scope`，含生成文件和测试输出。只要有一个任务声明范围，其他并发写任务也必须声明。双方均省略时沿用旧版并发行为。有 HEAD 提交的仓库会返回优先使用工作树的提示。 |
+| 在原目录修改 | 从首个写任务开始逐一声明互不重叠的 `write_scope`，范围包含生成文件和测试输出。追加并发任务时传 `allow_concurrent: true`。已有任务未声明范围时，等待它结束或使用独立 Git 工作树。所有任务都省略范围时沿用旧版显式开启并发的行为。 |
 | 一个任务包含多个独立部分 | 如果本机 Codex 配置支持原生子 Agent，可在同一个 Codex 任务中指定分工，由主 Agent 汇总和验收。MCP 客户端只需跟踪主任务。 |
 
-并发保护的范围是单个 MCP 服务进程。同一个 `session_id` 同时只能运行一个任务，只读任务也受此限制。等待当前轮次结束后即可续接。
+并发保护在单个 MCP 服务进程内生效。同一个 Git 工作树下的不同子目录按同一工作树检查。一个 `session_id` 同时只能运行一个任务，只读任务也受此限制。等待当前轮次结束后即可续接。
+
+并发写入被拒绝时，返回的 `blocking_job_id` 和 `reason` 会指出阻塞任务与原因。缺少并发许可或本次写入范围时，补齐参数再重试。已有任务缺少范围时，等待或使用独立 Git 工作树。双方范围重叠时，也可改用实际互不重叠的范围。
 
 ## 控制宿主 Token 消耗
 
@@ -198,7 +200,7 @@ agy
 | `mode` | `read`（默认）和 `review` 使用 `read-only`，`apply` 默认使用 `workspace-write`。 |
 | `review_base`、`review_commit`、`review_custom` | `mode: "review"` 时最多选择一项。全部省略时审查未提交改动。详见[代码审查](#用-codex-做代码审查)。 |
 | `model`、`effort`、`profile` | 覆盖模型 ID、推理档位或本地 Codex 配置档案。执行器接受 `none`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max` 和 `ultra` 档位，实际选择还须由模型和服务商支持。 |
-| `timeout` | 整个任务的执行时限，以秒为单位，须为非负整数。`0` 表示不限时。 |
+| `timeout` | 任务执行时限，以秒为单位，须为非负整数。省略时使用服务默认值，传 `0` 表示本次不限时。 |
 | `session_id`、`ephemeral` | 在 `read` 或 `apply` 中提供已保存的 Codex 会话 ID 可续接该会话。新会话默认持久化。一次性任务可设置 `ephemeral: true`。 |
 | `images` | 在 `read` 或 `apply` 中随任务发送的本地图片路径列表。 |
 | `worktree` | `true` 让 `read` 或 `apply` 任务在托管 Git 工作树中运行，默认 `false`。不能与 `ephemeral` 同时启用。 |
@@ -232,7 +234,7 @@ MCP 服务进程读取以下环境变量。工具调用显式传入的参数优�
 {"max_wait_seconds": 100}
 ```
 
-调完运行 `python3 scripts/doctor.py`，`Wait window` 一行显示当前生效值和来源。工具调用传入的 `wait_seconds` 超过上限时，报错也会给出修改路径。
+在服务进程的环境下运行[安装诊断](#验证安装)，可查看单次等待窗口和默认执行时限。任务启动与结束时，返回的 `timeout_seconds` 和 `timeout_source` 分别给出本任务的执行时限及来源。
 
 若两处均未指定模型、档位或配置档案，Codex 会沿用自身配置。手工注册 agy MCP 服务时，将各个 `--env` 放在服务名称前面。把示例中的 Codex 路径换成你本机 `command -v codex` 的输出。
 
@@ -278,7 +280,8 @@ printf '%s\n' 'List the main entry points.' | python3 scripts/execute.py --mode 
 | Codex 启动或认证失败 | 用服务进程的环境运行诊断脚本。如果客户端的 `PATH` 不同，设置 `AGY_CODEX_BIN`。检查 Codex 服务商配置。使用登录方式认证时，可运行 `codex login status`。 |
 | `get_codex_result` 静默查询返回 `running` | 本次等待已到期，默认等 55 秒；可在用户配置文件写 `max_wait_seconds`，或设置 `AGY_CODEX_MAX_WAIT`，重启客户端后生效。继续轮询同一编号。需要实时进度或排查停滞时，传 `wait_seconds: 0` 和 `include_progress: true`，可查看最近最多 20 条事件。 |
 | 客户端重连或遗失任务编号 | MCP 重启或 `agy --resume` 后，使用同一状态目录，调用 `list_codex_jobs` 和 `get_codex_result` 找回结果及 `session_id`。若缺少结束记录且启动进程已退出，状态为 `interrupted`。检查已有改动后，按需续接剩余工作。仍在运行的任务由原服务负责取消。 |
-| 任务超时或被取消 | 先检查实际文件和最近一次结果，再把剩余工作交给 Codex。中途取消或超时可能留下已做的部分修改。 |
+| 任务返回 `timeout` | 任务达到执行时限。检查已留下的修改，以及 `timeout_seconds` 和 `timeout_source`。继续时，用保存的 `session_id`、实际工作目录和合适的 `timeout` 启动新任务。 |
+| 任务被取消 | 先检查实际文件和最近一次结果，再把剩余工作交给 Codex。 |
 | 工作树、续接或图片选项报错 | 核对所选可执行文件的 `codex exec --help`、`codex exec resume --help` 和诊断报告的功能检查项，再按出错选项核对 Git 目录、会话 ID 或本地图片路径。 |
 
 每份记录保存最多 120 个字符的任务预览、会话编号更新和最终结果。磁盘保留最近 100 个已结束任务。要找回旧版保存在默认位置的记录，将 `AGY_CODEX_STATE_DIR` 指向原有的任务记录目录即可。

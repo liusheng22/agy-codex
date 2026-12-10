@@ -17,9 +17,11 @@ except ImportError:  # Python 3.9 and 3.10
     tomllib = None
 
 try:  # Installed as the agy_codex package
-    from .execute import APPLY_SANDBOX, config_path, env_value, resolve_max_wait, supports_review
+    from .execute import (APPLY_SANDBOX, config_path, env_value, invalid_timeout_message,
+                          resolve_execution_timeout, resolve_max_wait, supports_review)
 except ImportError:  # Executed directly as scripts/doctor.py
-    from execute import APPLY_SANDBOX, config_path, env_value, resolve_max_wait, supports_review
+    from execute import (APPLY_SANDBOX, config_path, env_value, invalid_timeout_message,
+                         resolve_execution_timeout, resolve_max_wait, supports_review)
 
 
 def run_probe(*command, stderr=subprocess.DEVNULL):
@@ -150,7 +152,10 @@ def diagnose():
     agy_version = version(agy)
     registered = registration(agy)
     wait_seconds, wait_source = resolve_max_wait()
+    timeout_seconds, timeout_source = resolve_execution_timeout()
     advice = []
+    if timeout_seconds is None:
+        advice.append(invalid_timeout_message(timeout_source))
     if not python_ok:
         advice.append("Select a Python 3.9+ interpreter for scripts/server.py.")
     if not codex_version:
@@ -175,7 +180,8 @@ def diagnose():
         advice.append("For Antigravity, check agy plugin list and agy mcp list. "
                       "Use one of the installation methods in the README.")
     return {
-        "ok": bool(python_ok and codex_version and features["--json"] and features["--sandbox"]),
+        "ok": bool(python_ok and codex_version and features["--json"] and features["--sandbox"]
+                   and timeout_seconds is not None),
         "checks": {
             "python": {"version": platform.python_version(), "ok": python_ok},
             "codex": {"path": codex, "version": codex_version, "features": features,
@@ -183,6 +189,7 @@ def diagnose():
             "credentials": auth,
             "agy": {"path": agy, "version": agy_version, "registration": registered},
             "limits": {"max_wait_seconds": wait_seconds, "source": wait_source,
+                       "timeout_seconds": timeout_seconds, "timeout_source": timeout_source,
                        "config": str(config_path())},
         },
         "advice": advice,
@@ -203,6 +210,9 @@ def main():
         print("Apply sandbox", checks["codex"]["apply_sandbox"])
         limits = checks["limits"]
         print(f"Wait window {limits['max_wait_seconds']}s  ({limits['source']})")
+        timeout = limits["timeout_seconds"]
+        timeout_label = "invalid" if timeout is None else f"{timeout}s" if timeout else "unlimited"
+        print(f"Execution limit {timeout_label}  ({limits['timeout_source']})")
         for name in ("codex", "agy"):
             tool = checks[name]
             print(f"{name} {tool['version'] or '(version unavailable)'}  {tool['path'] or '(not found)'}")
