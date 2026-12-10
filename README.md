@@ -2,25 +2,28 @@ English | [简体中文](README.zh-CN.md)
 
 # AGY Codex
 
+**Antigravity + Codex bridge.** Plan and accept in Antigravity (`agy`); hand implementation and code review to your local Codex CLI as tracked jobs you can wait on, cancel, and resume after a restart.
+
 <!-- mcp-name: io.github.liusheng22/agy-codex -->
 
 [![M8ven Score](https://m8ven.ai/badge/mcp/liusheng22/agy-codex)](https://m8ven.ai/mcp/liusheng22/agy-codex?s=readme)
 [![liusheng22/agy-codex MCP server](https://glama.ai/mcp/servers/liusheng22/agy-codex/badges/score.svg)](https://glama.ai/mcp/servers/liusheng22/agy-codex)
 [![Listed on mcpservers.org](https://mcpservers.org/badge.svg)](https://mcpservers.org/servers/liusheng22/agy-codex)
+[![AGY Codex MCP on mcprush](https://mcprush.com/badge/agy-codex-mcp/compact.svg)](https://mcprush.com/to/agy-codex-mcp?ref=badge)
 
 > Codex is getting dumb but the quota is huge. Antigravity is great but the quota is never enough. Why choose? Run both.
 
-Once installed, you just ask in Antigravity as usual. The actual work is handed to Codex automatically: Codex burns its own quota, Antigravity keeps the asking and the acceptance, and both get the job done with Antigravity's quota lasting a lot longer.
+Once installed you keep working in Antigravity. Every handoff becomes a job: Antigravity writes the task, your local Codex CLI runs it, and the result comes back with an ID — wait on one or many, cancel it, or reopen it after a restart. Planning and acceptance stay with you, and the long edits and the review pass stop breaking your flow.
 
-**Contents**: [Why](#why-agy-codex-exists) · [How it works](#how-it-works) · [Requirements](#requirements) · [Install](#install) · [Handoff example](#antigravity-agy-full-handoff-example) · [Parallel jobs](#parallel-jobs-in-the-same-directory) · [Token use](#controlling-host-token-use) · [Tool reference](#tool-reference) · [Troubleshooting](#recovery-and-troubleshooting)
+**Contents**: [Why](#why-agy-codex-exists) · [How it works](#how-it-works) · [Requirements](#requirements) · [Install](#install) · [Handoff example](#antigravity-agy-full-handoff-example) · [Code review](#code-review-with-codex) · [Parallel jobs](#parallel-jobs-in-the-same-directory) · [Token use](#controlling-host-token-use) · [Tool reference](#tool-reference) · [FAQ](#faq) · [Troubleshooting](#recovery-and-troubleshooting)
 
 ![Example workflow in Antigravity CLI showing two parallel Codex jobs and the final test results](assets/agy-codex-demo.gif)
 
 ## Why AGY Codex exists
 
-Antigravity is good at planning, research and acceptance. Long implementation runs are where it gets expensive, and some hard backend work is better done by Codex. AGY Codex connects the two: planning stays in Antigravity; implementation and read-only review run through the local Codex CLI, on its own quota.
+Antigravity is good at planning, research and acceptance. Codex is better at long implementation runs and a skeptical review pass. The friction is the handoff itself: another window, a task you have to explain twice, a run that may or may not still be alive.
 
-AGY Codex wraps `codex exec --json` as a local MCP service. A client can start a job, wait for one or several jobs, cancel a running job, and retrieve persisted results. Codex uses your existing provider and model configuration.
+AGY Codex turns each handoff into a job. It wraps `codex exec --json` as a local MCP service: start a job, wait for one or several, cancel it, and read the persisted result after a restart. Planning and acceptance stay in Antigravity, and Codex uses your existing provider and model configuration.
 
 ## How it works
 
@@ -43,7 +46,7 @@ The client sends a self-contained task and an absolute project directory. In v2.
 | Python | 3.9+ with the standard library | 3.9.6 and 3.14.6 |
 | Codex CLI | Configured for local use, with `exec --json` and `--sandbox`. Resume, images and managed worktrees require the corresponding CLI features. | `codex-cli 0.172.0` |
 | Antigravity (`agy`) CLI | Required for the native plugin and the `agy` commands below. Other MCP stdio clients can use the standalone server. | `agy 1.5.21` |
-| Operating system | macOS and Linux use POSIX process groups. Native Windows uses a process termination fallback and has not been tested here. To use the POSIX behavior on Windows, run the client, Python and Codex together in WSL. | macOS |
+| Operating system | The test workflow includes Linux, macOS and native Windows. For POSIX behavior on Windows, run the client, Python and Codex together in WSL. | macOS |
 
 ## Installation
 
@@ -95,7 +98,7 @@ Install the stdio server as a Python package (Python 3.9+). The plugin and stand
 ```sh
 pip install agy-codex
 # or run without installing:
-uvx agy-codex-mcp
+uvx --from agy-codex agy-codex-mcp
 ```
 
 Point the client at the `agy-codex-mcp` command:
@@ -118,14 +121,14 @@ After `agy-codex` shows as connected, open Claude Code in that project and ask i
 
 ### Verify the installation
 
-Run the diagnostic from the repository root or the directory where you installed the standalone skill. Use the JSON form for automation.
+After installing the Python package, run `agy-codex-doctor` or `agy-codex-doctor --json`. From a source checkout or standalone skill installation, run the bundled script.
 
 ```sh
 python3 scripts/doctor.py
 python3 scripts/doctor.py --json
 ```
 
-The JSON report includes `ok` and `checks`. A zero exit code means the Python and core Codex checks passed. Look at individual checks for optional CLI features and agy integration. In the client, check that `start_codex`, `get_codex_result`, `wait_codex_jobs`, `cancel_codex` and `list_codex_jobs` are available. The conversation below exercises the connection and model access.
+The JSON report includes `ok` and `checks`. A zero exit code means the Python and core Codex checks passed. Look at individual checks for optional CLI features and agy integration. Reading provider settings from `config.toml` requires Python 3.11 or newer. In the client, check that `start_codex`, `get_codex_result`, `wait_codex_jobs`, `cancel_codex` and `list_codex_jobs` are available. The conversation below exercises the connection and model access.
 
 ## A complete handoff in Antigravity (`agy`)
 
@@ -163,11 +166,26 @@ Poll a single job with just its ID. For several jobs, call `wait_codex_jobs` onc
 
 On hosts such as agy, a lightweight subagent can dispatch jobs, poll quietly, run agreed tests and gather `git diff --stat` and key diff snippets. The primary model retains planning, inspects critical diffs and behavior, and makes the final acceptance decision. Avoid rereading entire files. Use `/compact` or start a fresh conversation between independent milestones.
 
+## Code review with Codex
+
+`mode: review` runs `codex exec review` in the read-only sandbox. Include an absolute `workdir` in each call.
+
+| Goal | Call |
+| --- | --- |
+| Review staged, unstaged and untracked changes | `mode: "review"` |
+| Review against a base branch | `mode: "review"`, `review_base: "main"` |
+| Review one commit | `mode: "review"`, `review_commit: "<sha>"` |
+| Review a scope described in the instructions | `mode: "review"`, `review_custom: true`, `task: "Review the uncommitted changes, focusing on error handling."` |
+
+The Git scopes take an optional `task` as a job description. When supplied, `review_note` explains that Codex did not receive it as instructions. Custom review takes a nonempty `task` and cannot be combined with either Git scope field.
+
+Use the installation diagnostic to check review support. If your Codex CLI lacks the native review command or flags, update Codex or use `mode: "read"` with explicit review instructions.
+
 ## Tool reference
 
 | Tool | Arguments | Result and use |
 | --- | --- | --- |
-| `start_codex` | `workdir` and `task` required. Options below. | Starts a job and returns its `job_id`. |
+| `start_codex` | Required `workdir` and mode-specific arguments below. | Starts a job and returns its `job_id`. |
 | `get_codex_result` | `job_id`, optional `wait_seconds` (0 up to the configured wait window, 55 by default — see [Environment](#environment)), `include_progress` (default `false`), `after_progress` (integer ≥ 0) | By default, waits for completion or expiry. A running reply gives ID, status, elapsed time and, when available, session ID, latest event sequence and kind, and changed-file count. A terminal reply includes launch parameters, result and reported file paths. `include_progress: true` adds up to 20 recent events and any reported paths. A cursor also wakes on new events and returns up to 20 events after it. Advance the cursor to `last_progress.seq`. |
 | `wait_codex_jobs` | Nonempty `job_ids`, optional `wait_seconds` (same limits), `wait_all` and `include_progress` (both default `false`) | Waits until any listed job finishes, all finish with `wait_all: true`, or the window expires. Returns `all_done`, finished and running IDs, and one snapshot per distinct ID in input order. Check individual statuses for failures, cancellations and timeouts. |
 | `cancel_codex` | `job_id` | Stops a running job. A repeated call on a finished job returns its result with `already_finished: true`. Inspect partial edits after cancellation. |
@@ -177,13 +195,15 @@ On hosts such as agy, a lightweight subagent can dispatch jobs, poll quietly, ru
 
 | Field | Meaning |
 | --- | --- |
-| `workdir`, `task` | Existing absolute project directory and a nonempty, self-contained instruction. Include the intended result and how to check it. |
-| `mode` | `read` (default) always uses `read-only`. `apply` defaults to `workspace-write`. |
+| `workdir` | Absolute path to an existing project directory. |
+| `task` | Required nonempty instructions for `read`, `apply` and custom review. Optional description for a Git-scoped review. |
+| `mode` | `read` (default) and `review` use `read-only`. `apply` defaults to `workspace-write`. |
+| `review_base`, `review_commit`, `review_custom` | Choose at most one with `mode: "review"`. Omit all three for uncommitted changes. See [code review](#code-review-with-codex). |
 | `model`, `effort`, `profile` | Override the model ID, reasoning effort or local Codex profile. The launcher accepts `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` and `ultra` for effort. Choose a value supported by the selected model and provider. |
 | `timeout` | Total execution time in seconds, a nonnegative integer. `0` means unlimited. |
-| `session_id`, `ephemeral` | Supply a previously saved Codex session ID to continue it with a new task. New sessions are persistent by default. Set `ephemeral: true` for a one-off task that needs no later resume. |
-| `images` | List of local image file paths to attach to the prompt. |
-| `worktree` | `true` runs Codex in a managed Git worktree. Default `false`. Mutually exclusive with `ephemeral: true`. |
+| `session_id`, `ephemeral` | Supply a saved Codex session ID with `read` or `apply` to continue that session. New sessions are persistent by default. Set `ephemeral: true` for a one-off task. |
+| `images` | List of local image paths to attach in `read` or `apply` mode. |
+| `worktree` | `true` runs a `read` or `apply` task in a managed Git worktree. Default `false`. Mutually exclusive with `ephemeral: true`. |
 | `add_dirs` | List of additional local directories to pass to Codex with `--add-dir`. Use only directories the task needs. |
 | `allow_concurrent` | Opt into concurrent in-place writes in the same project. Default `false`. |
 | `write_scope` | Optional nonempty list of allowed files or directories for `apply`, for example `["src/parser", "tests/test_parser.py"]`. Paths may be new and must resolve inside `workdir` or an `add_dirs` root. The server checks for overlap at launch and reports observed out-of-scope edits in `scope_violations` at completion. |
@@ -234,6 +254,23 @@ From the repository root, pipe a task into the launcher. It prints a single fina
 ```sh
 printf '%s\n' 'List the main entry points.' | python3 scripts/execute.py --mode read --workdir "$PWD"
 ```
+
+## FAQ
+
+**How do I use Codex from Antigravity?**
+Install the plugin, then keep asking in Antigravity as usual. The handoff happens over MCP: Antigravity plans and accepts, Codex implements and reviews.
+
+**Do I need a ChatGPT subscription, or can I use an API key or a custom provider?**
+Both work. Configure the login or provider in Codex. The installation diagnostic reports authentication signals without printing credential values.
+
+**Does it work on Windows?**
+The executor supports native Windows. The test workflow includes a Windows runner. See [requirements](#requirements) for the WSL option.
+
+**How is this different from running `codex` in a terminal?**
+Each task gets a job ID. The server retains job records across restarts, supports batch waits and cancellation, and can isolate apply tasks in Git worktrees. Apply jobs report observed file changes.
+
+**Is this the same as a Codex plugin that calls Antigravity?**
+No, it is the opposite direction. Those plugins let Codex ask Antigravity for a second opinion; AGY Codex lets Antigravity hand implementation and review to Codex, and adds job tracking, worktrees and change audits.
 
 ## Recovery and troubleshooting
 

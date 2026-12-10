@@ -2,23 +2,26 @@
 
 # AGY Codex
 
+**Antigravity + Codex 桥。** 规划和验收留在 Antigravity（`agy`），实施和代码审查交给本机 Codex CLI；每次交接都是一个可追踪的任务。
+
 [![M8ven Score](https://m8ven.ai/badge/mcp/liusheng22/agy-codex)](https://m8ven.ai/mcp/liusheng22/agy-codex?s=readme)
 [![liusheng22/agy-codex MCP server](https://glama.ai/mcp/servers/liusheng22/agy-codex/badges/score.svg)](https://glama.ai/mcp/servers/liusheng22/agy-codex)
 [![Listed on mcpservers.org](https://mcpservers.org/badge.svg)](https://mcpservers.org/servers/liusheng22/agy-codex)
+[![AGY Codex MCP on mcprush](https://mcprush.com/badge/agy-codex-mcp/compact.svg)](https://mcprush.com/to/agy-codex-mcp?ref=badge)
 
 > Codex 降智但额度多，Antigravity 好用但额度不够。选谁呢？小孩子才做选择，成年人全都要！
 
-装上之后，你在 Antigravity 里正常提需求，实际干活儿执行的自动交给 Codex。用 Codex 的额度干活，用 Antigravity 提需求和验收，既把活儿干好又能让 Antigravity 额度超级耐用！
+装上之后你还是在 Antigravity 里干活。每次交接都会变成一个任务：Antigravity 写清楚要做什么，本机 Codex 去执行，回来的结果带编号——可以等、可以取消，重启后还能找回。规划和验收留在你手上，长时间的改动和审查不再打断你。
 
-**目录**：[为什么存在](#agy-codex-为什么存在) · [工作原理](#工作原理) · [环境要求](#环境要求) · [安装](#安装) · [交接示例](#antigravity-agy-完整交接示例) · [并行执行](#在同一目录并行执行) · [Token 消耗](#控制宿主-token-消耗) · [工具参考](#工具参考) · [故障排查](#恢复与故障排查)
+**目录**：[为什么存在](#agy-codex-为什么存在) · [工作原理](#工作原理) · [环境要求](#环境要求) · [安装](#安装) · [交接示例](#antigravity-agy-完整交接示例) · [代码审查](#用-codex-做代码审查) · [并行执行](#在同一目录并行执行) · [Token 消耗](#控制宿主-token-消耗) · [工具参考](#工具参考) · [常见问题](#常见问题) · [故障排查](#恢复与故障排查)
 
 ![Antigravity CLI 示例，两项 Codex 任务并行执行并通过测试](assets/agy-codex-demo.gif)
 
 ## AGY Codex 为什么存在
 
-Antigravity 擅长规划、查资料和验收，但长任务吃额度；一些硬后端活，Codex 更稳。AGY Codex 把两头接起来：规划和验收留在 Antigravity，实施和只读审查交给本机 Codex，额度也分开算。
+Antigravity 擅长规划、查资料和验收；Codex 更扛得住长实施和挑刺式审查。真正麻烦的是交接本身：多开一个窗口、把需求再讲一遍、跑到一半不知道还活着没有。
 
-AGY Codex 把 `codex exec --json` 封装为本地 MCP 服务。客户端可以创建任务、等待一个或多个任务、取消正在运行的任务，并查回持久化结果。Codex 沿用你已有的服务商和模型配置。
+AGY Codex 把每次交接变成一个任务：把 `codex exec --json` 封装成本地 MCP 服务，可以创建任务、等一个或多个任务、取消任务，重启后还能查回结果。规划和验收留在 Antigravity，Codex 沿用你已有的服务商和模型配置。
 
 ## 工作原理
 
@@ -41,7 +44,7 @@ flowchart LR
 | Python | 3.9 及以上，仅使用标准库 | 3.9.6、3.14.6 |
 | Codex CLI | 已完成本地配置，支持 `exec --json` 和 `--sandbox`。续接会话、图片及托管工作树需要 CLI 支持对应功能。 | `codex-cli 0.172.0` |
 | Antigravity (`agy`) CLI | 原生插件和下文的 `agy` 命令需要此 CLI。其他支持 MCP stdio 的客户端可以使用独立服务。 | `agy 1.5.21` |
-| 操作系统 | macOS 与 Linux 使用 POSIX 进程组。原生 Windows 使用备用进程终止方式，尚未经本机验证。如需在 Windows 使用 POSIX 行为，可在同一个 WSL 环境中运行客户端、Python 和 Codex。 | macOS |
+| 操作系统 | 测试工作流覆盖 Linux、macOS 和原生 Windows。如需在 Windows 使用 POSIX 行为，可在同一个 WSL 环境中运行客户端、Python 和 Codex。 | macOS |
 
 ## 安装
 
@@ -93,7 +96,7 @@ agy mcp list
 ```sh
 pip install agy-codex
 # 或免安装直接运行：
-uvx agy-codex-mcp
+uvx --from agy-codex agy-codex-mcp
 ```
 
 客户端配置指向 `agy-codex-mcp` 命令：
@@ -116,14 +119,14 @@ claude mcp list
 
 ### 验证安装
 
-在仓库根目录或独立 Skill 的安装目录运行诊断脚本。自动化检查可使用 JSON 输出。
+安装 Python 包后，运行 `agy-codex-doctor` 或 `agy-codex-doctor --json`。从源码或独立 Skill 安装时，运行随附的诊断脚本。
 
 ```sh
 python3 scripts/doctor.py
 python3 scripts/doctor.py --json
 ```
 
-JSON 报告包含 `ok` 和 `checks`。退出码为零表示 Python 和 Codex 核心检查通过，可选 CLI 功能及 agy 集成的结果见对应检查项。在客户端确认能找到 `start_codex`、`get_codex_result`、`wait_codex_jobs`、`cancel_codex` 和 `list_codex_jobs` 五个工具。下面的对话可以实际检验工具连接和模型访问。
+JSON 报告包含 `ok` 和 `checks`。退出码为零表示 Python 和 Codex 核心检查通过，可选 CLI 功能及 agy 集成的结果见对应检查项。读取 `config.toml` 中的服务商设置需要 Python 3.11 或更新版本。在客户端确认能找到 `start_codex`、`get_codex_result`、`wait_codex_jobs`、`cancel_codex` 和 `list_codex_jobs` 五个工具。下面的对话可以实际检验工具连接和模型访问。
 
 ## Antigravity (`agy`) 完整交接示例
 
@@ -161,11 +164,26 @@ agy
 
 在 agy 等支持轻量子 Agent 的宿主中，可以委派子 Agent 派发任务、静默轮询、运行约定测试，并收集 `git diff --stat` 和关键差异片段。主模型负责规划、检查关键差异和实际行为，并作出最终验收判断。按需读取相关代码，避免反复通读整个文件。独立里程碑之间可执行 `/compact` 或开启新会话。
 
+## 用 Codex 做代码审查
+
+`mode: review` 在只读沙箱中运行 `codex exec review`。每次调用都要提供绝对路径 `workdir`。
+
+| 需求 | 传参 |
+| --- | --- |
+| 审查已暂存、未暂存和未跟踪的改动 | `mode: "review"` |
+| 审查相对某个分支的改动 | `mode: "review"`，`review_base: "main"` |
+| 审查某个提交 | `mode: "review"`，`review_commit: "<sha>"` |
+| 按指令指定审查范围和侧重点 | `mode: "review"`，`review_custom: true`，`task: "审查未提交改动，重点检查错误处理。"` |
+
+按 Git 范围审查时，`task` 可用来描述任务。传入描述时，返回的 `review_note` 会说明这段文字未作为指令发给 Codex。自定义审查需要非空 `task`，且不能同时指定分支或提交。
+
+用安装诊断检查审查支持。所装 Codex CLI 缺少审查命令或所需选项时，可升级 Codex，或用 `mode: "read"` 提供明确的审查指令。
+
 ## 工具参考
 
 | 工具 | 参数 | 返回值与用法 |
 | --- | --- | --- |
-| `start_codex` | 必填 `workdir` 和 `task`，可选参数见下表。 | 启动任务，返回 `job_id`。 |
+| `start_codex` | 必填 `workdir`，其余参数按模式填写，见下表。 | 启动任务，返回 `job_id`。 |
 | `get_codex_result` | `job_id`，可选 `wait_seconds`（0 到当前等待窗口，默认 55，见[环境变量](#环境变量)）、`include_progress`（默认 `false`）、`after_progress`（非负整数）。 | 默认等到任务结束或本次等待到期。运行中仅返回编号、状态和耗时，有数据时附会话编号、最新事件序号与类型、变更文件数。结束时返回启动参数、结果和已报告的文件路径。传 `include_progress: true` 可查看最近最多 20 条事件及已报告的路径。传游标还会在有新事件时提前返回最近最多 20 条增量事件，下次使用 `last_progress.seq`。 |
 | `wait_codex_jobs` | 非空的 `job_ids` 数组，可选 `wait_seconds`（同上）、`wait_all` 和 `include_progress`（均默认 `false`）。 | 默认等任一任务结束，传 `wait_all: true` 则等全部结束，到达本次等待时限也会返回。结果含 `all_done`、已结束和运行中的编号，以及按输入顺序去重的任务快照。失败、取消或超时见各任务状态。 |
 | `cancel_codex` | `job_id` | 停止正在运行的任务。再次取消已结束的任务会返回原结果及 `already_finished: true`。取消后核查已写入的文件。 |
@@ -175,13 +193,15 @@ agy
 
 | 字段 | 含义 |
 | --- | --- |
-| `workdir`、`task` | 已存在的项目目录绝对路径，以及非空、可独立理解的任务说明。请写明交付目标和验收方式。 |
-| `mode` | `read`（默认）始终使用 `read-only`，`apply` 默认使用 `workspace-write`。 |
+| `workdir` | 已存在的项目目录绝对路径。 |
+| `task` | `read`、`apply` 和自定义审查要求非空指令。按 Git 范围审查时，可填写任务描述。 |
+| `mode` | `read`（默认）和 `review` 使用 `read-only`，`apply` 默认使用 `workspace-write`。 |
+| `review_base`、`review_commit`、`review_custom` | `mode: "review"` 时最多选择一项。全部省略时审查未提交改动。详见[代码审查](#用-codex-做代码审查)。 |
 | `model`、`effort`、`profile` | 覆盖模型 ID、推理档位或本地 Codex 配置档案。执行器接受 `none`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max` 和 `ultra` 档位，实际选择还须由模型和服务商支持。 |
 | `timeout` | 整个任务的执行时限，以秒为单位，须为非负整数。`0` 表示不限时。 |
-| `session_id`、`ephemeral` | 提供已保存的 Codex 会话 ID，即可在该会话中继续新的任务。新会话默认持久化。无需后续续接的一次性任务可设置 `ephemeral: true`。 |
-| `images` | 随任务发送的本地图片路径列表。 |
-| `worktree` | `true` 让 Codex 在托管 Git 工作树中运行，默认 `false`。不能与 `ephemeral` 同时启用。 |
+| `session_id`、`ephemeral` | 在 `read` 或 `apply` 中提供已保存的 Codex 会话 ID 可续接该会话。新会话默认持久化。一次性任务可设置 `ephemeral: true`。 |
+| `images` | 在 `read` 或 `apply` 中随任务发送的本地图片路径列表。 |
+| `worktree` | `true` 让 `read` 或 `apply` 任务在托管 Git 工作树中运行，默认 `false`。不能与 `ephemeral` 同时启用。 |
 | `add_dirs` | 通过 `--add-dir` 传给 Codex 的额外本地目录列表，只填写任务所需的目录。 |
 | `allow_concurrent` | 允许在同一个项目的原目录并发写入，默认 `false`。 |
 | `write_scope` | `apply` 可填写允许修改的文件或目录，如 `["src/parser", "tests/test_parser.py"]`。列表至少包含一项，路径可以尚未创建，解析后须在 `workdir` 或某个 `add_dirs` 内。启动时检查并发范围重叠，结束时通过 `scope_violations` 报告观察到的越界路径。 |
@@ -232,6 +252,23 @@ agy mcp add --env AGY_CODEX_BIN=/absolute/path/to/codex \
 ```sh
 printf '%s\n' 'List the main entry points.' | python3 scripts/execute.py --mode read --workdir "$PWD"
 ```
+
+## 常见问题
+
+**怎么在 Antigravity 里用 Codex？**
+装好插件后照常在 Antigravity 里提需求即可。交接通过 MCP 完成：Antigravity 负责规划和验收，Codex 负责实施和审查。
+
+**必须订阅 ChatGPT 吗？用 API key 或自定义服务商可以吗？**
+都可以。在 Codex 中配置登录方式或服务商。安装诊断会报告它检测到的认证信息，且省略凭据值。
+
+**支持 Windows 吗？**
+执行器支持原生 Windows，测试工作流包含 Windows 环境。WSL 用法见[环境要求](#环境要求)。
+
+**和直接在终端里跑 `codex` 有什么区别？**
+每个任务都有编号。服务重启后可查询已保存的任务记录。服务支持批量等待、取消任务，也能把 apply 任务放在独立的 Git 工作树中运行，并报告观察到的文件变更。
+
+**和「让 Codex 调用 Antigravity」的插件是一回事吗？**
+不是，方向相反。那类插件让 Codex 找 Antigravity 要第二意见；AGY Codex 是让 Antigravity 把实施和审查交给 Codex，并额外提供任务跟踪、工作树和变更清单。
 
 ## 恢复与故障排查
 
