@@ -11,22 +11,31 @@ import subprocess
 import sys
 from pathlib import Path
 
+try:
+    import tomllib
+except ImportError:  # Python 3.9 and 3.10
+    tomllib = None
+
 try:  # Installed as the agy_codex package
-    from .execute import APPLY_SANDBOX, config_path, env_value, resolve_max_wait
+    from .execute import APPLY_SANDBOX, config_path, env_value, resolve_max_wait, supports_review
 except ImportError:  # Executed directly as scripts/doctor.py
-    from execute import APPLY_SANDBOX, config_path, env_value, resolve_max_wait
+    from execute import APPLY_SANDBOX, config_path, env_value, resolve_max_wait, supports_review
 
 
-def probe(*command):
-    """Keep subprocess output private, including MCP command lines and environment."""
+def run_probe(*command, stderr=subprocess.DEVNULL):
     try:
-        result = subprocess.run(
-            command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        return subprocess.run(
+            command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=stderr,
             encoding="utf-8", errors="replace", timeout=5, check=False,
         )
     except (OSError, subprocess.TimeoutExpired):
         return None
-    return result.stdout if result.returncode == 0 else None
+
+
+def probe(*command):
+    """Keep subprocess output private, including MCP command lines and environment."""
+    result = run_probe(*command)
+    return result.stdout if result is not None and result.returncode == 0 else None
 
 
 def version(executable):
@@ -56,6 +65,76 @@ def registration(agy):
     return {"plugin": plugin, "mcp": mcp}
 
 
+def provider_from_config(path):
+    """Identify the default provider configured at the top level."""
+    unavailable = {"provider": None, "env_key": None}
+    if not path.is_file():
+        return {**unavailable, "config_status": "absent"}
+    if tomllib is None:
+        return {**unavailable, "config_status": "parser-unavailable"}
+    try:
+        with path.open("rb") as config_file:
+            config = tomllib.load(config_file)
+    except OSError:
+        return {**unavailable, "config_status": "unreadable"}
+    except ValueError:
+        return {**unavailable, "config_status": "invalid"}
+    provider = config.get("model_provider")
+    if not isinstance(provider, str) or not provider.strip():
+        return {**unavailable, "config_status": "parsed"}
+    providers = config.get("model_providers")
+    section = providers.get(provider) if isinstance(providers, dict) else None
+    env_key = section.get("env_key") if isinstance(section, dict) else None
+    return {"provider": provider, "env_key": env_key if isinstance(env_key, str) else None,
+            "config_status": "parsed"}
+
+
+LOGIN_METHODS = {
+    "logged in using chatgpt": "chatgpt",
+    "logged in using an api key": "api-key",
+    "logged in using workload identity": "workload-identity",
+    "logged in using access token": "access-token",
+    "logged in using personal access token": "personal-access-token",
+    "logged in using amazon bedrock api key": "bedrock-api-key",
+    "logged in using amazon bedrock aws access keys": "bedrock-access-keys",
+}
+
+
+def login_state(codex):
+    """Return fixed status labels without exposing CLI output or credential fragments."""
+    result = run_probe(codex, "login", "status", stderr=subprocess.STDOUT) if codex else None
+    if result is None:
+        return "unknown", "unknown"
+    lines = [line.strip().casefold() for line in result.stdout.splitlines()]
+    if result.returncode == 0:
+        for line in lines:
+            if line in LOGIN_METHODS:
+                return LOGIN_METHODS[line], "detected"
+            if line.startswith(("api key configured -", "logged in using an api key -")):
+                return "api-key", "detected"
+    if result.returncode == 1 and "not logged in" in lines:
+        return "unknown", "not-logged-in"
+    return "unknown", "unknown"
+
+
+def credential_state(codex):
+    directory = Path(os.environ.get("CODEX_HOME") or (Path.home() / ".codex"))
+    config = directory / "config.toml"
+    method, status = login_state(codex)
+    provider = provider_from_config(config)
+    env_key = provider["env_key"]
+    return {
+        "method": method,
+        "login_status": status,
+        "auth.json": (directory / "auth.json").is_file(),
+        "config.toml": config.is_file(),
+        **provider,
+        "env_key_set": bool(env_key and os.environ.get(env_key, "").strip()),
+        "CODEX_API_KEY": bool(os.environ.get("CODEX_API_KEY", "").strip()),
+        "OPENAI_API_KEY": bool(os.environ.get("OPENAI_API_KEY", "").strip()),
+    }
+
+
 def diagnose():
     python_ok = sys.version_info >= (3, 9)
     codex = shutil.which(env_value("BIN", "codex"))
@@ -65,12 +144,8 @@ def diagnose():
         flag: bool(re.search(r"(?<![\w-])" + re.escape(flag) + r"(?![\w-])", help_text))
         for flag in ("--json", "--sandbox", "--worktree", "resume", "--image")
     }
-    directory = Path.home() / ".codex"
-    auth = {
-        "auth.json": (directory / "auth.json").is_file(),
-        "config.toml": (directory / "config.toml").is_file(),
-        "OPENAI_API_KEY": "OPENAI_API_KEY" in os.environ,
-    }
+    auth = credential_state(codex)
+    features["review"] = bool(codex and supports_review(codex))
     agy = shutil.which("agy")
     agy_version = version(agy)
     registered = registration(agy)
@@ -80,11 +155,20 @@ def diagnose():
         advice.append("Select a Python 3.9+ interpreter for scripts/server.py.")
     if not codex_version:
         advice.append("Install Codex CLI or set AGY_CODEX_BIN to a working executable.")
-    elif not all(features.values()):
-        missing = ", ".join(name for name, available in features.items() if not available)
-        advice.append(f"Update Codex CLI for exec support for {missing}.")
-    if not auth["auth.json"] and not auth["OPENAI_API_KEY"]:
-        advice.append("If authentication fails, run codex login or configure your provider.")
+    else:
+        missing = [name for name in ("--json", "--sandbox") if not features[name]]
+        if missing:
+            advice.append(f"Update Codex CLI for exec support for {', '.join(missing)}.")
+        if not features["review"]:
+            advice.append("Review mode requires a newer Codex CLI with the supported `exec review` options. "
+                          "Update Codex CLI, or use `mode: read` with a read-only review instruction.")
+    if auth["method"] == "unknown" and not any(
+        auth[name] for name in ("env_key_set", "CODEX_API_KEY", "OPENAI_API_KEY")
+    ):
+        advice.append("No authentication method was detected. "
+                      "Check `codex login status` or your model provider's credentials.")
+    if auth["config_status"] == "parser-unavailable":
+        advice.append("Provider configuration detection requires Python 3.11 or newer.")
     if not agy_version:
         advice.append("For Antigravity, install agy and confirm agy --version works.")
     elif not any(registered.values()):
@@ -131,7 +215,12 @@ def main():
         for title, items in sections:
             print(title)
             for label, state in items.items():
-                print(f"  {label:<16} {state_labels[state]}")
+                if isinstance(state, bool):
+                    print(f"  {label:<16} {state_labels[state]}")
+                elif state in (None, ""):
+                    print(f"  {label:<16} unknown")
+                else:
+                    print(f"  {label:<16} {state}")
         for suggestion in report["advice"]:
             print(suggestion)
     return 0 if report["ok"] else 1

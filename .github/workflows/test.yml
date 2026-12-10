@@ -14,20 +14,29 @@ jobs:
         include:
           - os: ubuntu-24.04
             python: "3.9"
+            bin: python3
           - os: ubuntu-latest
             python: "3.12"
+            bin: python3
           - os: macos-latest
             python: "3.12"
+            bin: python3
+          - os: windows-latest
+            python: "3.12"
+            bin: python
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
       - name: Run tests from outside the repository
-        run: cd /tmp && python3 -m unittest discover -s "$GITHUB_WORKSPACE/tests" -v
+        shell: bash
+        run: cd "$RUNNER_TEMP" && ${{ matrix.bin }} -m unittest discover -s "$GITHUB_WORKSPACE/tests" -v
       - name: Check skill copies
+        shell: bash
         run: diff -u SKILL.md skills/agy-codex/SKILL.md
       - name: Validate JSON manifests
+        shell: bash
         run: |
-          python3 -m json.tool plugin.json > /dev/null
-          python3 -m json.tool mcp_config.json > /dev/null
+          ${{ matrix.bin }} -m json.tool plugin.json > /dev/null
+          ${{ matrix.bin }} -m json.tool mcp_config.json > /dev/null

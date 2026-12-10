@@ -29,6 +29,9 @@ import time
 from pathlib import Path
 
 spec = json.loads(Path("spec.json").read_text(encoding="utf-8"))
+if sys.argv[1:] == ["exec", "review", "--help"]:
+    print(spec.get("review_help", "--uncommitted --base --commit --json --output-last-message --ephemeral"))
+    sys.exit(0)
 Path("invocation.json").write_text(json.dumps({
     "args": sys.argv[1:], "stdin": sys.stdin.buffer.read().decode("utf-8"),
     "cwd": os.getcwd(), "sandbox": os.environ.get("AGY_CODEX_SANDBOX"),
@@ -353,6 +356,98 @@ class ExecuteTests(unittest.TestCase):
         self.assertIn("--worktree cannot be combined with --ephemeral.", stderr)
         self.assertFalse((self.workdir / "invocation.json").exists())
 
+    def test_review_defaults_to_uncommitted_and_accepts_no_task(self):
+        self.spec(events=[COMPLETED], last="审查结果")
+        events, _ = self.invoke("--review", task="")
+        seen = self.invocation()
+        args = seen["args"]
+        self.assertEqual(args[args.index("exec") + 1], "review")
+        self.assertIn("--uncommitted", args)
+        self.assertNotIn("--skip-git-repo-check", args)
+        self.assertEqual(args[args.index("-s") + 1], "read-only")
+        self.assertEqual(seen["stdin"], "")
+        self.assertEqual(events[-1], {
+            "status": "completed", "mode": "review", "review_scope": "uncommitted", "summary": "审查结果",
+        })
+
+    def test_custom_review_passes_prompt(self):
+        self.spec(events=[COMPLETED])
+        events, _ = self.invoke("--review", "--review-custom", "--ephemeral", task="看看有没有问题")
+        seen = self.invocation()
+        args = seen["args"]
+        self.assertEqual(args[args.index("exec") + 1], "review")
+        self.assertNotIn("--uncommitted", args)
+        self.assertNotIn("resume", args)
+        self.assertIn("--ephemeral", args)
+        self.assertEqual(args[-1], "-")
+        self.assertEqual(seen["stdin"], "看看有没有问题")
+        self.assertEqual(events[-1]["review_scope"], "custom")
+        self.assertNotIn("review_note", events[-1])
+
+    def test_git_review_uses_task_as_description(self):
+        self.spec(events=[COMPLETED])
+        for flags, native_flag, scope in (
+            ((), "--uncommitted", "uncommitted"),
+            (("--review-base", "release/next"), "--base=release/next", "base"),
+            (("--review-commit", "abc123"), "--commit=abc123", "commit"),
+        ):
+            with self.subTest(scope=scope):
+                events, _ = self.invoke("--review", *flags, task="作业描述")
+                seen = self.invocation()
+                self.assertIn(native_flag, seen["args"])
+                self.assertNotIn("-", seen["args"])
+                self.assertEqual(seen["stdin"], "")
+                self.assertEqual(events[-1]["review_scope"], scope)
+                self.assertIn("review_note", events[-1])
+
+    def test_review_probe_failure_is_advisory(self):
+        self.spec(events=[COMPLETED], review_help="Usage: codex exec [OPTIONS] [PROMPT]\n"
+                                                  "--json --sandbox --output-last-message")
+        events, _ = self.invoke("--review", task="")
+        self.assertEqual(events[-1]["status"], "completed")
+        self.assertEqual(events[-1]["review_support"], "unverified")
+        self.assertTrue((self.workdir / "invocation.json").exists())
+
+    def test_custom_review_requires_task(self):
+        self.spec(events=[COMPLETED])
+        events, _ = self.invoke("--review", "--review-custom", task="", expected=1)
+        self.assertIn("标准输入中没有任务", events[-1]["error"])
+        self.assertFalse((self.workdir / "invocation.json").exists())
+
+    def test_review_ref_limits_windows_batch_launchers(self):
+        for binary in ("codex.CMD", "codex.bat"):
+            with self.subTest(binary=binary):
+                self.assertTrue(execute.review_ref_supported(binary, "release/1.2", windows=True))
+                self.assertTrue(execute.review_ref_supported(binary, "修复/登录", windows=True))
+                self.assertTrue(execute.review_ref_supported(binary, "feature-中文", windows=True))
+                self.assertFalse(execute.review_ref_supported(binary, "release%tag", windows=True))
+                self.assertFalse(execute.review_ref_supported(binary, "a&b", windows=True))
+                self.assertFalse(execute.review_ref_supported(binary, "a b", windows=True))
+        self.assertTrue(execute.review_ref_supported("codex.exe", "release%tag", windows=True))
+        self.assertTrue(execute.review_ref_supported("codex.cmd", "release%tag", windows=False))
+
+    def test_review_ref_rejects_option_like_names(self):
+        self.spec(events=[COMPLETED])
+        events, _ = self.invoke("--review", "--review-base=-main", task="", expected=1)
+        self.assertIn("审查引用不能以连字符开头", events[-1]["error"])
+        self.assertFalse((self.workdir / "invocation.json").exists())
+
+    def test_review_rejects_incompatible_flags(self):
+        self.spec(events=[COMPLETED])
+        for flags, message in (
+            (("--review", "--mode", "apply"), "read-only"),
+            (("--review", "--session-id", "previous"), "--session-id"),
+            (("--review", "--worktree"), "--worktree"),
+            (("--review", "--review-base", "main", "--review-commit", "abc"), "not allowed with argument"),
+            (("--review", "--review-base", "main", "--review-custom"), "not allowed with argument"),
+            (("--review-base", "main"), "require --review"),
+            (("--review-custom",), "require --review"),
+        ):
+            with self.subTest(flags=flags):
+                _, stderr = self.invoke(*flags, expected=2)
+                self.assertIn(message, stderr)
+        self.assertFalse((self.workdir / "invocation.json").exists())
+
     def test_progress_summary_and_file_limits(self):
         paths = ["中" * 415] + [f"file-{i}" for i in range(203)]
         command = "echo " + "a" * 210
@@ -457,13 +552,33 @@ class ExecuteTests(unittest.TestCase):
         with (self.workdir / "lock").open("rb") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
-    def test_non_posix_termination_escalates_after_grace(self):
-        child = mock.Mock()
-        child.wait.side_effect = [subprocess.TimeoutExpired("codex", 1.5), 1]
-        with mock.patch.object(os, "name", "nt"):
+    def test_non_posix_termination_uses_absolute_system_path_and_timeout(self):
+        child = mock.Mock(pid=99)
+        child.poll.return_value = None
+        system_tool = r"C:\Windows\System32\taskkill.exe"
+        with mock.patch.object(os, "name", "nt"), \
+                mock.patch.object(execute, "windows_taskkill", return_value=system_tool), \
+                mock.patch.object(execute.subprocess, "run", return_value=mock.Mock(returncode=0)) as run:
             execute.stop_child(child)
-        self.assertEqual(child.mock_calls, [mock.call.terminate(), mock.call.wait(timeout=1.5),
-                                            mock.call.kill(), mock.call.wait()])
+        self.assertEqual(run.call_args.args[0], [system_tool, "/PID", "99", "/T", "/F"])
+        self.assertEqual(run.call_args.kwargs["timeout"], 2)
+        self.assertEqual(child.mock_calls, [mock.call.poll(), mock.call.wait(timeout=0.5)])
+
+    def test_non_posix_termination_reports_failed_tree_cleanup_after_killing_leader(self):
+        for kwargs in ({"side_effect": FileNotFoundError("taskkill not found")},
+                       {"side_effect": subprocess.TimeoutExpired("taskkill", 2)},
+                       {"return_value": mock.Mock(returncode=1)}):
+            with self.subTest(kwargs=kwargs):
+                child = mock.Mock(pid=4321)
+                child.poll.return_value = None
+                child.wait.side_effect = [subprocess.TimeoutExpired("codex", 0.5), 1]
+                with mock.patch.object(os, "name", "nt"), \
+                        mock.patch.object(execute, "windows_taskkill", return_value=r"C:\Windows\System32\taskkill.exe"), \
+                        mock.patch.object(execute.subprocess, "run", **kwargs):
+                    with self.assertRaisesRegex(execute.WindowsProcessCleanupError, "process tree cleanup"):
+                        execute.stop_child(child)
+                self.assertEqual(child.mock_calls, [mock.call.poll(), mock.call.wait(timeout=0.5),
+                                                    mock.call.kill(), mock.call.wait(timeout=0.5)])
 
 
 if __name__ == "__main__":

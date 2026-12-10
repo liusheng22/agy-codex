@@ -25,6 +25,7 @@ Repository = "https://github.com/liusheng22/agy-codex"
 
 [project.scripts]
 agy-codex-mcp = "agy_codex.server:main"
+agy-codex-doctor = "agy_codex.doctor:main"
 
 [tool.setuptools]
 packages = ["agy_codex"]

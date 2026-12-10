@@ -26,6 +26,55 @@ def env_value(suffix, default=""):
     return default
 
 
+def supports_review(codex, *, workdir=None, ephemeral=False):
+    if not codex:
+        return False
+    try:
+        result = subprocess.run(
+            [codex, "exec", "review", "--help"], cwd=workdir, stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, encoding="utf-8",
+            errors="replace", timeout=5, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    flags = ("--uncommitted", "--base", "--commit", "--json", "--output-last-message")
+    if ephemeral:
+        flags += ("--ephemeral",)
+    return result.returncode == 0 and all(
+        re.search(r"(?<![\w-])" + re.escape(flag) + r"(?![\w-])", result.stdout)
+        for flag in flags
+    )
+
+
+def review_selection(task, *, review_base=None, review_commit=None, review_custom=False):
+    if review_base is not None:
+        selection = {"review_scope": "base", "review_base": review_base}
+    elif review_commit is not None:
+        selection = {"review_scope": "commit", "review_commit": review_commit}
+    elif review_custom:
+        return {"review_scope": "custom"}
+    else:
+        selection = {"review_scope": "uncommitted"}
+    if task.strip():
+        selection["review_note"] = "任务文本仅作为描述记录；如需把指示发送给 Codex，请用 review_custom。"
+    return selection
+
+
+WINDOWS_BATCH_METACHARACTERS = frozenset('&|<>^%"!`\n\r\t ')
+
+
+def review_ref_supported(codex, ref, *, windows=os.name == "nt"):
+    if not windows or ref is None:
+        return True
+    # Windows batch launchers can reinterpret an argv value as command syntax.
+    # Keep Unicode branch names (for example 修复/登录) while rejecting characters
+    # that cmd.exe would treat as syntax.
+    extensions = {os.path.splitext(path)[1].lower() for path in (codex, os.path.realpath(codex))}
+    if extensions.isdisjoint({".cmd", ".bat"}):
+        return True
+    return not any(character in WINDOWS_BATCH_METACHARACTERS for character in ref)
+
+
 def config_path():
     """Return the user configuration file. It lives outside the plugin so upgrades keep it."""
     explicit = env_value("CONFIG").strip()
@@ -427,46 +476,106 @@ def read_events(lines, stream, session_id, restricted_macos=False):
     return completed, summary, failure, metadata
 
 
-def stop_child(child):
-    if os.name == "posix":
+WINDOWS_CANCEL_FILE = "AGY_CODEX_INTERNAL_CANCEL_FILE"
+
+
+def windows_taskkill():
+    import ctypes
+    from ctypes import wintypes
+
+    system_directory = ctypes.WinDLL("kernel32", use_last_error=True).GetSystemDirectoryW
+    system_directory.argtypes = (wintypes.LPWSTR, wintypes.UINT)
+    system_directory.restype = wintypes.UINT
+    buffer = ctypes.create_unicode_buffer(260)
+    length = system_directory(buffer, len(buffer))
+    if not length:
+        raise ctypes.WinError(ctypes.get_last_error())
+    if length >= len(buffer):
+        raise OSError("Windows system directory exceeds MAX_PATH.")
+    # CreateProcess searches the project directory for an unqualified executable.
+    return str(Path(buffer.value) / "taskkill.exe")
+
+
+class WindowsProcessCleanupError(OSError):
+    pass
+
+
+def stop_windows_tree(child):
+    if child.poll() is not None:
+        return False
+    failure = None
+    try:
+        killed = subprocess.run(
+            [windows_taskkill(), "/PID", str(child.pid), "/T", "/F"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), timeout=2, check=False,
+        )
+        if killed.returncode:
+            failure = f"taskkill exited with code {killed.returncode}"
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        failure = str(exc)
+    try:
+        child.wait(timeout=0.5)
+    except (OSError, subprocess.TimeoutExpired):
         try:
-            os.killpg(child.pid, signal.SIGTERM)
-            deadline = time.monotonic() + 1.5
-            while time.monotonic() < deadline:
-                child.poll()  # Reap the leader even if a grandchild remains.
-                os.killpg(child.pid, 0)
-                time.sleep(0.05)
-            os.killpg(child.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-    else:
-        child.terminate()
-        try:
-            child.wait(timeout=1.5)
-        except subprocess.TimeoutExpired:
             child.kill()
+            child.wait(timeout=0.5)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise WindowsProcessCleanupError(f"Could not terminate Windows process {child.pid}: {exc}") from exc
+        failure = failure or "taskkill did not terminate the process"
+    if failure:
+        raise WindowsProcessCleanupError(f"Could not verify Windows process tree cleanup: {failure}.")
+    return True
+
+
+def stop_child(child):
+    if os.name == "nt":
+        return stop_windows_tree(child)
+    try:
+        os.killpg(child.pid, signal.SIGTERM)
+        deadline = time.monotonic() + 1.5
+        while time.monotonic() < deadline:
+            child.poll()  # Reap the leader even if a grandchild remains.
+            os.killpg(child.pid, 0)
+            time.sleep(0.05)
+        os.killpg(child.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
     child.wait()
+    return True
 
 
 def run_child(command, request, args, workdir, directory, stderr):
     path = directory / "events.jsonl"
+    env = os.environ.copy()
+    cancel_file = env.pop(WINDOWS_CANCEL_FILE, None)
+    cancel_path = Path(cancel_file) if os.name == "nt" and cancel_file else None
     cancelled = False
     status = None
+    cleanup_error = None
 
     def cancel(signum, frame):
         nonlocal cancelled
         cancelled = True
 
+    def cancellation_requested():
+        return cancelled or (cancel_path is not None and cancel_path.is_file())
+
     def finished():
-        nonlocal status
-        if child.poll() is not None:
+        nonlocal status, cleanup_error
+        if status or child.poll() is not None:
             return True
-        if cancelled:
+        if cancellation_requested():
             status = "cancelled"
         elif args.timeout and time.monotonic() - started >= args.timeout:
             status = "timeout"
         if status:
-            stop_child(child)
+            try:
+                stop_child(child)
+            except WindowsProcessCleanupError as exc:
+                if child.poll() is None:
+                    raise
+                cleanup_error = str(exc)
             return True
         return False
 
@@ -478,9 +587,11 @@ def run_child(command, request, args, workdir, directory, stderr):
         stdin.seek(0)
         previous = {sig: signal.signal(sig, cancel) for sig in signals}
         try:
+            if cancellation_requested():
+                return "cancelled", None, (False, "", None, {}), None
             child = subprocess.Popen(
                 command, cwd=workdir, stdin=stdin, stdout=output, stderr=stderr,
-                env={**os.environ, "AGY_CODEX_SANDBOX": SANDBOX[args.mode],
+                env={**env, "AGY_CODEX_SANDBOX": SANDBOX[args.mode],
                      "CODEX_EXECUTOR_SANDBOX": SANDBOX[args.mode]},
                 start_new_session=os.name == "posix",
                 creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
@@ -490,12 +601,12 @@ def run_child(command, request, args, workdir, directory, stderr):
                 result = read_events(event_lines(path, finished), args.stream, args.session_id,
                                      restricted_macos=is_restricted_macos_sandbox(SANDBOX[args.mode]))
             finally:
-                if child.poll() is None:
+                if not status and child.poll() is None:
                     stop_child(child)
         finally:
             for sig, handler in previous.items():
                 signal.signal(sig, handler)
-    return status, child.returncode, result
+    return status, child.returncode, result, cleanup_error
 
 
 def timeout_seconds(value):
@@ -525,16 +636,35 @@ def main():
     parser.add_argument("--worktree", action="store_true", help="使用独立的 Git 工作树。")
     parser.add_argument("--add-dir", action="append", default=[],
                         help="添加工作目录以外的目录，可重复指定。")
+    parser.add_argument("--review", action="store_true",
+                        help="调用 codex exec review 审查改动，只读。")
+    review_scope = parser.add_mutually_exclusive_group()
+    review_scope.add_argument("--review-base", help="审查相对该分支的改动，例如 main。")
+    review_scope.add_argument("--review-commit", help="审查该提交引入的改动。")
+    review_scope.add_argument("--review-custom", action="store_true",
+                              help="使用标准输入中的任务作为自定义审查提示。")
     args = parser.parse_args()
     if args.worktree and args.ephemeral:
         parser.error("--worktree cannot be combined with --ephemeral.")
-    for name in ("model", "profile", "session_id"):
+    if not args.review and (args.review_base is not None or args.review_commit is not None or args.review_custom):
+        parser.error("--review-base / --review-commit / --review-custom require --review.")
+    if args.review and args.session_id:
+        parser.error("--review cannot be combined with --session-id.")
+    if args.review and args.worktree:
+        parser.error("--review cannot be combined with --worktree.")
+    if args.review and args.image:
+        parser.error("--review cannot be combined with --image.")
+    if args.review and args.mode != "read":
+        parser.error("--review is read-only; use the default --mode read.")
+    for name in ("model", "profile", "session_id", "review_base", "review_commit"):
         value = getattr(args, name)
         if value is not None and not value.strip():
             parser.error(f"--{name.replace('_', '-')} 不能为空。")
     if args.effort is not None and args.effort not in EFFORTS:
         parser.error("推理档位无效。")
-    selection = {"mode": args.mode}
+    mode = "review" if args.review else args.mode
+    sandbox = "read-only" if args.review else SANDBOX[args.mode]
+    selection = {"mode": mode}
     if args.mode == "apply" and SANDBOX[args.mode] == "danger-full-access":
         selection["sandbox"] = SANDBOX[args.mode]
     for name in ("model", "effort", "profile", "session_id"):
@@ -560,30 +690,60 @@ def main():
         return emit("failed", **selection, error="当前 PATH 找不到 Codex CLI。")
     if os.path.dirname(codex):
         codex = os.path.abspath(codex)
+    elif args.review and os.name == "nt":
+        codex = shutil.which(codex) or codex
     task = sys.stdin.read()
-    if not task.strip():
+    if args.review:
+        selection.update(review_selection(task, review_base=args.review_base, review_commit=args.review_commit,
+                                          review_custom=args.review_custom))
+    if (not args.review or args.review_custom) and not task.strip():
         return emit("failed", **selection, error="标准输入中没有任务。")
+    if args.review:
+        review_ref = args.review_base or args.review_commit
+        if review_ref is not None and review_ref.startswith("-"):
+            return emit("failed", **selection, error="审查引用不能以连字符开头。")
+        if not review_ref_supported(codex, review_ref):
+            return emit("failed", **selection,
+                        error="此审查引用不能通过 Windows 批处理入口传递。请将 AGY_CODEX_BIN 指向 Codex .exe。")
+        if not supports_review(codex, workdir=workdir, ephemeral=args.ephemeral):
+            print("Codex CLI 的帮助文本中没有识别到全部 exec review 选项；继续执行，由 Codex 报告具体错误。",
+                  file=sys.stderr, flush=True)
+            selection["review_support"] = "unverified"
 
-    command = [codex, "-a", "never", "-s", SANDBOX[args.mode], "-C", str(workdir)]
+    command = [codex, "-a", "never", "-s", sandbox, "-C", str(workdir)]
     if args.profile is not None:
         command.extend(["-p", args.profile])
     for path in add_dirs:
         command.extend(["--add-dir", str(path)])
     command.append("exec")
     request = task
-    if args.session_id:
+    if args.review:
+        command.append("review")
+        if args.review_custom:
+            request = task.strip()
+        else:
+            if args.review_commit is not None:
+                command.append(f"--commit={args.review_commit}")
+            elif args.review_base is not None:
+                command.append(f"--base={args.review_base}")
+            else:
+                command.append("--uncommitted")
+            request = ""
+    elif args.session_id:
         command.append("resume")
     else:
         preamble = ("完成下列实施或审查任务，仅使用任务范围内的项目材料。"
                     "用任务所用语言简要报告实际操作、验证和未解决的问题。")
-        if is_restricted_macos_sandbox(SANDBOX[args.mode]):
+        if is_restricted_macos_sandbox(sandbox):
             preamble += "\n" + MACOS_SANDBOX_NOTE
         request = preamble + "\n\n" + task.strip()
 
     with tempfile.TemporaryDirectory() as temp, tempfile.TemporaryFile() as stderr:
         directory = Path(temp)
         last_message = directory / "last-message.txt"
-        command.extend(["--skip-git-repo-check", "--json", "-o", str(last_message)])
+        if not args.review:
+            command.append("--skip-git-repo-check")
+        command.extend(["--json", "-o", str(last_message)])
         if args.ephemeral:
             command.append("--ephemeral")
         if args.worktree:
@@ -596,11 +756,15 @@ def main():
             command.extend(["-i", str(path)])
         if args.session_id:
             command.append(args.session_id)
-        command.append("-")
-        print(f"正在调用 Codex（{SANDBOX[args.mode]}）", file=sys.stderr, flush=True)
+        if request.strip():
+            command.append("-")
+        label = sandbox + "，review" if args.review else sandbox
+        print(f"正在调用 Codex（{label}）", file=sys.stderr, flush=True)
         tracker = ChangeTracker(workdir, args.worktree) if args.mode == "apply" else None
         try:
-            status, code, parsed = run_child(command, request, args, workdir, directory, stderr)
+            status, code, parsed, cleanup_error = run_child(command, request, args, workdir, directory, stderr)
+        except WindowsProcessCleanupError as exc:
+            return emit("failed", **selection, cleanup_failed=True, error=str(exc))
         except OSError as exc:
             return emit("failed", **selection, error=str(exc))
         completed, summary, failure, metadata = parsed
@@ -609,6 +773,8 @@ def main():
         elif "files_changed" in metadata:
             metadata["files_changed"] = normalized_files(workdir, metadata["files_changed"])
         selection.update(metadata)
+        if cleanup_error:
+            return emit("failed", **selection, cleanup_failed=True, error=cleanup_error)
         if status:
             return emit(status, **selection, error="Codex 已停止，请先检查项目中可能存在的部分修改。")
         if code == 0 and completed:
@@ -622,6 +788,9 @@ def main():
             size = stderr.seek(0, os.SEEK_END)
             stderr.seek(max(0, size - 2000))
             failure = stderr.read(2000).decode("utf-8", "replace").strip()
+        if failure and "Not inside a trusted directory" in failure:
+            failure = ("mode=review 需要 git 仓库：当前工作目录不是仓库，或 Codex 未信任该目录。"
+                       "请改用 read 模式，或先在仓库内运行一次 Codex 以建立信任。")
         return emit("failed", **selection, exit_code=code, error=failure or "Codex 未返回完整结果。")
 
 

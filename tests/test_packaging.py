@@ -182,6 +182,7 @@ else:
         pyproject = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
         self.assertIn('name = "agy-codex"', pyproject)
         self.assertIn('agy-codex-mcp = "agy_codex.server:main"', pyproject)
+        self.assertIn('agy-codex-doctor = "agy_codex.doctor:main"', pyproject)
 
     def test_missing_codex_exits_one_with_json(self):
         report = self.run_doctor(1)

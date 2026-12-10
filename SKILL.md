@@ -9,7 +9,7 @@ description: Delegate implementation or read-only review to the local Codex CLI 
 
 When the user asks for implementation, announce the handoff and call `start_codex` in the same turn; do not end the turn after only announcing it.
 
-Use the user's language for the task, progress reports and final result. Include the authorized goal, relevant files, constraints and runnable acceptance checks. Use `read` for review and `apply` for authorized changes. For screenshots, pass readable local image paths in `images` and explain in `task` what Codex should examine or reproduce.
+Use the user's language for the task, progress reports and final result. Include the authorized goal, relevant files, constraints and runnable acceptance checks. Use `read` for a general read-only task, `review` for a code review of the working tree, a base branch or one commit (`review_base` / `review_commit`), and `apply` for authorized changes. For screenshots, pass readable local image paths in `images` and explain in `task` what Codex should examine or reproduce.
 
 Before editing a Git repository, check `git status --short` and `git worktree list`. Identify existing edits and dependencies. A new worktree starts from a commit. Account for any uncommitted inputs the task needs.
 
@@ -22,7 +22,7 @@ Only the operator sets `AGY_CODEX_APPLY_SANDBOX` in the executor environment. Wh
 
 ## Start, monitor and recover
 
-Call `start_codex` with an absolute `workdir`, a self-contained `task` and the chosen `mode`. Pass `model`, `effort`, `profile` and `timeout` when specified. Use `add_dirs` for additional directories the task needs. Keep the returned `job_id`. Sessions persist by default. Use `ephemeral: true` for a one-off job that needs no follow-up. The `ephemeral` and `worktree` options are mutually exclusive.
+Call `start_codex` with an absolute `workdir` and the chosen `mode`. Supply a self-contained `task` for `read`, `apply` or `review_custom: true`. For Git-scoped reviews, omit `task` and use `mode: review` for uncommitted changes, `review_base` for a base branch or `review_commit` for a single commit. To send custom review instructions, use `review_custom: true` and describe the scope in `task`. Pass `model`, `effort`, `profile` and `timeout` when specified. Use `add_dirs` for additional directories the task needs. Keep the returned `job_id`. Sessions persist by default. Use `ephemeral: true` for a one-off job, or `worktree: true` for a separate worktree in `read` or `apply`.
 
 Call `get_codex_result` with only `job_id`; repeat if still running. The wait window defaults to 55 seconds and is configurable through `max_wait_seconds` in the agy-codex config file or `AGY_CODEX_MAX_WAIT`, then a client restart. Intermediate commands do not wake the host model.
 
@@ -34,7 +34,7 @@ After `/compact`, an MCP restart or `agy --resume`, use `list_codex_jobs` and `g
 
 Use `cancel_codex` when the user stops the task or continued execution would compound a known mistake. Confirm the final status and inspect partial edits.
 
-For a launch, registration or CLI capability failure, run `python3 scripts/doctor.py` from the executor installation and address the failing check. For task errors, use the reported command, file or test failure to diagnose the cause.
+For a launch, registration or CLI capability failure, run `agy-codex-doctor` for a Python package installation or `python3 scripts/doctor.py` from the bundled executor. If the installed Codex CLI lacks native review support, update Codex or send a `read` task with explicit review instructions.
 
 ## Verify and follow up
 
@@ -46,4 +46,4 @@ Read the files and diff hunks needed for the decision. Avoid repeat full-file re
 
 Inspect `files_changed` and any `scope_violations` in the returned `worktree_path` or original directory. Apply results include shell writes from Git or directory snapshots. `files_changed_complete: false` signals a missing or truncated scan. With `files_changed_shared_workdir: true`, verify which writer made each edit.
 
-Check critical diffs, commands and behavior against the acceptance criteria. Confirm review findings against source. For rework, pass the saved `session_id`, effective workdir, mode and concrete failure to `start_codex`. Verify the fix and report outstanding gaps in the user's language.
+Check critical diffs, commands and behavior against the acceptance criteria. Confirm review findings against source. To resume a `read` or `apply` task, pass the saved `session_id`, effective workdir, mode and concrete failure to `start_codex`. Verify the fix and report outstanding gaps in the user's language.

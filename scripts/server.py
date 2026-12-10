@@ -18,12 +18,14 @@ from pathlib import Path
 
 try:  # Installed as the agy_codex package
     from .execute import (APPLY_SANDBOX, DEFAULT_EFFORT, DEFAULT_MODEL, DEFAULT_PROFILE, EFFORTS,
-                          SANDBOX, config_path, env_value, git_head, git_root, resolve_max_wait)
+                          SANDBOX, WINDOWS_CANCEL_FILE, WindowsProcessCleanupError, config_path,
+                          env_value, git_head, git_root, resolve_max_wait, review_selection, stop_child)
     from .ledger import Ledger, StoredJob, utc_now
     from .version import VERSION
 except ImportError:  # Executed directly as scripts/server.py
     from execute import (APPLY_SANDBOX, DEFAULT_EFFORT, DEFAULT_MODEL, DEFAULT_PROFILE, EFFORTS,
-                         SANDBOX, config_path, env_value, git_head, git_root, resolve_max_wait)
+                         SANDBOX, WINDOWS_CANCEL_FILE, WindowsProcessCleanupError, config_path,
+                         env_value, git_head, git_root, resolve_max_wait, review_selection, stop_child)
     from ledger import Ledger, StoredJob, utc_now
     from version import VERSION
 
@@ -50,10 +52,14 @@ STRING = {"type": "string", "minLength": 1, "pattern": r"\S"}
 STRINGS = {"type": "array", "items": STRING}
 FLAG = {"type": "boolean", "default": False}
 TOOLS = [
-    tool("start_codex", "Start a local Codex task and return its job ID.", {
+    tool("start_codex", "Start a local Codex task and return its job ID. Use mode=review to run codex exec review against uncommitted changes, a base branch, a single commit, or with a custom prompt.", {
         "workdir": {**STRING, "description": "Absolute path to the project directory."},
-        "task": STRING,
-        "mode": {"type": "string", "enum": list(SANDBOX), "default": "read"},
+        "task": {**STRING, "description": "Required for read, apply, and custom review. Optional job description for review of a Git scope."},
+        "mode": {"type": "string", "enum": list(SANDBOX) + ["review"], "default": "read",
+                 "description": "read runs Codex without edits, apply lets it write, review runs codex exec review (read-only)."},
+        "review_base": {**STRING, "description": "With mode=review: review changes against this base branch, e.g. main."},
+        "review_commit": {**STRING, "description": "With mode=review: review the changes introduced by this commit SHA."},
+        "review_custom": {**FLAG, "description": "With mode=review: use task as custom review instructions. Mutually exclusive with review_base and review_commit."},
         "model": STRING,
         "effort": {"type": "string", "enum": list(EFFORTS)},
         "profile": STRING,
@@ -66,7 +72,7 @@ TOOLS = [
         "add_dirs": {**STRINGS, "description": "Additional directories for the sandbox."},
         "write_scope": {**STRINGS, "minItems": 1, "description": "Allowed file or directory paths for apply mode; checked for overlap on concurrent writes and audited on completion."},
         "allow_concurrent": {**FLAG, "description": "Allow concurrent writes to disjoint files in the same project."},
-    }, ("workdir", "task"), {
+    }, ("workdir",), {
         "title": "Start Codex task",
         "readOnlyHint": False,
         "destructiveHint": True,
@@ -190,17 +196,26 @@ class Job:
         self.finished = None
         self.result = None
         self.stopping = False
+        self.cancel_directory = None
+        self.cancel_path = None
+        self.cleanup_error = None
+        self.windows_tree_stopped = False
         self.events = deque(maxlen=200)
         self.files = {}
         self.record = None
         stderr = tempfile.TemporaryFile()
         try:
+            env = None
+            if os.name == "nt":
+                self.cancel_directory = tempfile.TemporaryDirectory()
+                self.cancel_path = Path(self.cancel_directory.name) / "cancel"
+                env = {**os.environ, WINDOWS_CANCEL_FILE: str(self.cancel_path)}
             with tempfile.TemporaryFile(mode="w+", encoding="utf-8") as request:
                 request.write(task)
                 request.seek(0)
                 self.process = subprocess.Popen(
                     argv, cwd=str(workdir), stdin=request, stdout=subprocess.PIPE, stderr=stderr,
-                    encoding="utf-8", errors="replace",
+                    encoding="utf-8", errors="replace", env=env,
                     creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0,
                 )
             # The caller holds jobs_lock. Exclusive creation also claims the ID across processes.
@@ -223,10 +238,17 @@ class Job:
             stderr.close()
             if self.record is not None:
                 self.record.close()
-            if hasattr(self, "process"):
-                self.process.terminate()
-                self.process.wait()
-                self.process.stdout.close()
+            try:
+                if hasattr(self, "process"):
+                    with self.process.stdout:
+                        if os.name == "nt":
+                            stop_child(self.process)
+                        else:
+                            self.process.terminate()
+                            self.process.wait()
+            finally:
+                if self.cancel_directory is not None:
+                    self.cancel_directory.cleanup()
             raise
 
     def record_files(self, paths):
@@ -258,6 +280,7 @@ class Job:
 
     def collect(self, stderr):
         result = None
+        launcher_reported_result = False
         with stderr, self.process.stdout as output:
             try:
                 for line in output:
@@ -283,18 +306,36 @@ class Job:
                                for key in ("session_id", "worktree_path")):
                             continue
                         result = event
+                        launcher_reported_result = True
                 self.process.wait()
                 if result is None:
                     stderr.seek(max(0, stderr.tell() - 1600))
                     error = stderr.read().decode("utf-8", "replace").strip()
                     result = {"status": "failed", "error": error or "Launcher returned no result."}
             except (OSError, ValueError) as exc:
-                self.process.terminate()
-                self.process.wait()
                 result = {"status": "failed", "error": str(exc)}
+                if os.name == "nt":
+                    try:
+                        stop_child(self.process)
+                    except WindowsProcessCleanupError as cleanup:
+                        result.update(cleanup_failed=True, error=str(cleanup))
+                else:
+                    self.process.terminate()
+                    self.process.wait()
         with changed:
-            if self.stopping and result["status"] == "failed":
-                result = {**result, "status": "cancelled"}
+            if self.cancel_directory is not None:
+                try:
+                    self.cancel_directory.cleanup()
+                except OSError as exc:
+                    print(f"Warning: could not remove Windows cancellation directory: {exc}", file=sys.stderr)
+            if self.cleanup_error:
+                result.update(status="failed", cleanup_failed=True, error=self.cleanup_error)
+            elif self.stopping and result["status"] == "failed" and not result.get("cleanup_failed"):
+                if self.cancel_path is None or self.windows_tree_stopped:
+                    result["status"] = "cancelled"
+                elif not launcher_reported_result:
+                    result["cleanup_failed"] = True
+                    result["error"] = "Windows process tree cleanup could not be confirmed. " + result["error"]
             self.record_session(result.get("session_id"))
             if isinstance(result.get("files_changed"), list):
                 self.files.clear()
@@ -320,20 +361,29 @@ class Job:
             changed.notify_all()
 
     def request_stop(self):
-        # execute.py forwards this signal to the private Codex process group.
         if self.stopping or self.process.poll() is not None:
             return
         self.stopping = True
+        if self.cancel_path is not None:
+            # MCP clients may launch Windows stdio servers without a console.
+            try:
+                self.cancel_path.touch()
+            except OSError:
+                self.force_stop_windows()
+            return
         try:
-            if os.name == "nt":
-                try:
-                    self.process.send_signal(signal.CTRL_BREAK_EVENT)
-                    return
-                except OSError:
-                    pass
             self.process.terminate()
         except ProcessLookupError:
             pass
+
+    def force_stop_windows(self):
+        # The caller holds jobs_lock so collect() records any cleanup error.
+        try:
+            if stop_child(self.process):
+                self.windows_tree_stopped = True
+        except WindowsProcessCleanupError as exc:
+            self.cleanup_error = str(exc)
+            raise
 
     def elapsed(self):
         return int((self.finished if self.finished is not None else time.monotonic()) - self.started)
@@ -367,13 +417,27 @@ class Job:
         return {**self.selection, **(self.result or {"status": "running"}), **snapshot}
 
 
-def start_codex(workdir, task, mode="read", model=DEFAULT_MODEL, effort=DEFAULT_EFFORT,
+def start_codex(workdir, task=None, mode="read", model=DEFAULT_MODEL, effort=DEFAULT_EFFORT,
                 profile=DEFAULT_PROFILE, timeout=None, session_id=None, ephemeral=False,
-                images=(), worktree=False, add_dirs=(), allow_concurrent=False, write_scope=None):
+                images=(), worktree=False, add_dirs=(), allow_concurrent=False, write_scope=None,
+                review_base=None, review_commit=None, review_custom=False):
     if worktree and ephemeral:
         raise ValueError("worktree cannot be combined with ephemeral.")
     if write_scope is not None and mode != "apply":
         raise ValueError("write_scope is only supported when mode is apply.")
+    task = task or ""
+    if (mode != "review" or review_custom) and not task.strip():
+        raise ValueError("Missing required argument: task")
+    if mode == "review":
+        if sum((review_base is not None, review_commit is not None, review_custom)) > 1:
+            raise ValueError("review_base, review_commit, and review_custom are mutually exclusive.")
+        for label, value in (("session_id", session_id), ("worktree", worktree)):
+            if value:
+                raise ValueError(f"{label} is not supported when mode is review.")
+        if images:
+            raise ValueError("images is not supported when mode is review.")
+    elif review_base is not None or review_commit is not None or review_custom:
+        raise ValueError("review_base / review_commit / review_custom require mode=review.")
     path = Path(workdir)
     if not path.is_absolute() or not path.is_dir():
         raise ValueError("workdir must be an absolute path to an existing directory.")
@@ -382,7 +446,17 @@ def start_codex(workdir, task, mode="read", model=DEFAULT_MODEL, effort=DEFAULT_
     if mode == "apply" and APPLY_SANDBOX == "danger-full-access":
         selection["sandbox"] = APPLY_SANDBOX
     argv = [sys.executable, str(Path(__file__).with_name("execute.py")), "--stream",
-            "--workdir", str(path), "--mode", mode]
+            "--workdir", str(path), "--mode", "read" if mode == "review" else mode]
+    if mode == "review":
+        argv.append("--review")
+        if review_commit is not None:
+            argv.append(f"--review-commit={review_commit}")
+        elif review_base is not None:
+            argv.append(f"--review-base={review_base}")
+        elif review_custom:
+            argv.append("--review-custom")
+        selection.update(review_selection(task, review_base=review_base, review_commit=review_commit,
+                                          review_custom=review_custom))
     for key, value in (("model", model), ("effort", effort), ("profile", profile)):
         if value is not None:
             validate_value(key, value, SCHEMAS["start_codex"]["properties"][key])
@@ -516,9 +590,18 @@ def finish_stopping(job, deadline):
     try:
         job.process.wait(timeout=max(0, deadline - time.monotonic()))
     except subprocess.TimeoutExpired:
-        job.process.kill()
-        job.process.wait()
-    job.reader.join()
+        if os.name == "nt":
+            with jobs_lock:
+                job.force_stop_windows()
+        else:
+            job.process.kill()
+            job.process.wait()
+    if os.name == "nt":
+        job.reader.join(timeout=1.5)
+        if job.reader.is_alive():
+            raise OSError("Timed out collecting the Windows launcher result.")
+    else:
+        job.reader.join()
 
 
 def cancel_codex(job_id):
@@ -593,7 +676,7 @@ def dispatch(method, params, poll=blocking_poll):
             data = handlers[name](**arguments)
             if data is None:
                 return None  # The long-poll scheduler owns this response.
-            return tool_result(data, False if name == "cancel_codex" else None)
+            return tool_result(data, False if name == "cancel_codex" and not data.get("cleanup_failed") else None)
         except (OSError, TypeError, ValueError) as exc:
             return tool_result({"status": "failed", "error": str(exc)})
     raise KeyError(method)
@@ -694,14 +777,22 @@ def main():
         pass
     finally:
         workers.shutdown(wait=True)
-        with jobs_lock:
-            running = [job for job in jobs.values() if job.result is None]
+        try:
+            with jobs_lock:
+                running = [job for job in jobs.values() if job.result is None]
+                for job in running:
+                    try:
+                        job.request_stop()
+                    except WindowsProcessCleanupError as exc:
+                        print(f"Warning: {exc}", file=sys.stderr)
+            deadline = time.monotonic() + 3.0
             for job in running:
-                job.request_stop()
-        deadline = time.monotonic() + 3.0
-        for job in running:
-            finish_stopping(job, deadline)
-        polls.close()
+                try:
+                    finish_stopping(job, deadline)
+                except OSError as exc:
+                    print(f"Warning: {exc}", file=sys.stderr)
+        finally:
+            polls.close()
 
 
 def finite_number(text):

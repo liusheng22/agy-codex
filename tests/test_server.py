@@ -17,27 +17,29 @@ from pathlib import Path
 if __package__:
     from .git_fixture import make_repo
 else:
-    from git_fixture import make_repo
+    from git_fixture import lock_file, make_repo
 
 
 THIS_FILE = Path(__file__).resolve()
 SERVER = THIS_FILE.parents[1] / "scripts" / "server.py"
 
 
-def lock_file(handle):
-    """Use an OS-owned lock so the test can observe the mock process exiting."""
-    if os.name == "nt":
-        import msvcrt
-        handle.seek(0)
-        msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-    else:
-        import fcntl
-        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-
-
 def mock_codex(argv):
     state = Path(os.environ["MOCK_CODEX_STATE"])
-    task = sys.stdin.read().splitlines()[-1]
+    if argv == ["exec", "review", "--help"]:
+        print("--uncommitted --base --commit --json --output-last-message --ephemeral")
+        return
+    prompt = sys.stdin.read().splitlines()
+    task = prompt[-1] if prompt else None
+    if task is None:
+        if "--uncommitted" in argv:
+            task = "review-uncommitted"
+        elif any(arg.startswith("--base=") for arg in argv):
+            task = "review-base"
+        elif any(arg.startswith("--commit=") for arg in argv):
+            task = "review-commit"
+        else:
+            raise AssertionError("Expected task or Git review scope")
     session = argv[-2] if "resume" in argv else str(uuid.uuid4())
 
     def emit(kind, **payload):
@@ -46,7 +48,7 @@ def mock_codex(argv):
     with (state / (task + ".lock")).open("a+b") as handle:
         lock_file(handle)
         (state / (task + ".json")).write_text(json.dumps({
-            "argv": argv, "cwd": os.getcwd(),
+            "argv": argv, "cwd": os.getcwd(), "prompt": prompt,
         }), encoding="utf-8")
         if (state / (task + ".fail")).exists():
             emit("turn.failed", error={"message": "mock failure"})
@@ -282,6 +284,47 @@ class ServerTest(unittest.TestCase):
                         self.assertEqual(data["sandbox"], effective)
                     else:
                         self.assertNotIn("sandbox", data)
+
+    def test_review_git_scopes_and_custom_prompt(self):
+        for scope, options, native_flag in (
+            ("uncommitted", {}, "--uncommitted"),
+            ("base", {"review_base": "main", "task": "job description"}, "--base=main"),
+            ("commit", {"review_commit": "abc123"}, "--commit=abc123"),
+            ("custom", {"review_custom": True, "task": "review-custom", "ephemeral": True}, "-"),
+        ):
+            with self.subTest(scope=scope):
+                launch = self.tool("start_codex", workdir=str(self.repo), mode="review", **options)
+                job = launch["job_id"]
+                mock_task = "review-" + scope
+                invocation = self.mock_invocation(mock_task)
+                argv = invocation["argv"]
+                self.assertIn(native_flag, argv)
+                self.assertEqual(argv[argv.index("-s") + 1], "read-only")
+                self.assertEqual(invocation["prompt"], [mock_task] if scope == "custom" else [])
+                if scope == "custom":
+                    self.assertIn("--ephemeral", argv)
+                final = self.finish(job, mock_task)
+                for data in (launch, final):
+                    self.assertEqual(data["review_scope"], scope)
+                    self.assertEqual("review_note" in data, scope == "base")
+                record_path = self.root / "state" / (job + ".jsonl")
+                first_record = json.loads(record_path.read_text(encoding="utf-8").splitlines()[0])
+                self.assertEqual(first_record["task_preview"], options.get("task", ""))
+
+    def test_missing_task_and_incompatible_review_options_do_not_create_jobs(self):
+        for options, error in (
+            ({}, "Missing required argument: task"),
+            ({"mode": "apply"}, "Missing required argument: task"),
+            ({"mode": "review", "review_custom": True}, "Missing required argument: task"),
+            ({"mode": "review", "review_base": "main", "review_commit": "abc123"}, "mutually exclusive"),
+            ({"mode": "review", "review_custom": True, "review_base": "main", "task": "focus"},
+             "mutually exclusive"),
+            ({"mode": "read", "review_custom": True, "task": "focus"}, "require mode=review"),
+        ):
+            with self.subTest(options=options):
+                result = self.tool("start_codex", expect_error=True, workdir=str(self.repo), **options)
+                self.assertIn(error, result["error"])
+        self.assertEqual(self.tool("list_codex_jobs")["jobs"], [])
 
     def test_invalid_apply_sandbox_warns_and_keeps_workspace_write(self):
         self.env["AGY_CODEX_APPLY_SANDBOX"] = "invalid"

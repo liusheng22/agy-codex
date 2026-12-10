@@ -1,6 +1,18 @@
-"""Build isolated Git histories without using global identity or commit hooks."""
+"""Shared helpers for Git fixtures and cross-process locks."""
 
+import os
 import subprocess
+
+
+def lock_file(handle):
+    """Use an OS-owned lock so a test can observe another process exiting."""
+    if os.name == "nt":
+        import msvcrt
+        handle.seek(0)
+        msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+    else:
+        import fcntl
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
 
 def make_repo(path, files=None, next_files=None):
