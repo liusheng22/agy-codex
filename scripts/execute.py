@@ -688,6 +688,9 @@ def main():
     codex = env_value("BIN") or shutil.which("codex")
     if not codex:
         return emit("failed", **selection, error="当前 PATH 找不到 Codex CLI。")
+    # Windows reports a bare WinError here, which drops the path the operator needs.
+    if not os.path.exists(codex) and shutil.which(codex) is None:
+        return emit("failed", **selection, error=f"Codex CLI 不可执行：{codex}")
     if os.path.dirname(codex):
         codex = os.path.abspath(codex)
     elif args.review and os.name == "nt":
