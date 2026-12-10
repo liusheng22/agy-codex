@@ -7,12 +7,12 @@
     "url": "https://github.com/liusheng22/agy-codex",
     "source": "github"
   },
-  "version": "2.6.1",
+  "version": "2.6.2",
   "packages": [
     {
       "registryType": "pypi",
       "identifier": "agy-codex",
-      "version": "2.6.1",
+      "version": "2.6.2",
       "transport": {
         "type": "stdio"
       }

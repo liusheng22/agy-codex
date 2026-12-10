@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "agy-codex"
 dynamic = ["version"]
-description = "Hand implementation and read-only review from Antigravity to the local Codex CLI over MCP."
+description = "Antigravity plugin and local MCP server: plan and accept in agy, hand implementation and code review to your local Codex CLI as tracked jobs."
 readme = "README.md"
 requires-python = ">=3.9"
 license = { text = "MIT" }

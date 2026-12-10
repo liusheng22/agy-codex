@@ -1,5 +1,9 @@
 # Changelog
 
+## v2.6.2
+
+- Package summary: `pyproject.toml` description now matches the coordination-first positioning used by the README and the MCP Registry. PyPI and directory listings read this field. No code changes.
+
 ## v2.6.1
 
 - Registry metadata fix: `server.json` description shortened to the registry's 100-character limit, so the tagged publish workflow can validate. No code changes.
