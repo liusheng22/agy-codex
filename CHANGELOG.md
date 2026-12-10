@@ -1,5 +1,9 @@
 # Changelog
 
+## v2.6.1
+
+- Registry metadata fix: `server.json` description shortened to the registry's 100-character limit, so the tagged publish workflow can validate. No code changes.
+
 ## v2.6.0
 
 - `mode: review` runs `codex exec review` against uncommitted changes, a base branch or a single commit, so git computes the diff and Codex only reviews it. `review_custom: true` sends free-form review instructions instead of a Git scope.

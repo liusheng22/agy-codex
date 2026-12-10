@@ -2,17 +2,17 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.liusheng22/agy-codex",
   "title": "AGY Codex",
-  "description": "Hand implementation and read-only review from Antigravity to the local Codex CLI, as tracked jobs with IDs, cancellation and restart recovery.",
+  "description": "Hand implementation and code review from Antigravity to the local Codex CLI as tracked jobs.",
   "repository": {
     "url": "https://github.com/liusheng22/agy-codex",
     "source": "github"
   },
-  "version": "2.6.0",
+  "version": "2.6.1",
   "packages": [
     {
       "registryType": "pypi",
       "identifier": "agy-codex",
-      "version": "2.6.0",
+      "version": "2.6.1",
       "transport": {
         "type": "stdio"
       }

@@ -3,7 +3,7 @@
   "name": "agy-codex",
   "displayName": "AGY Codex",
   "logo": "assets/logo.svg",
-  "version": "2.6.0",
+  "version": "2.6.1",
   "description": "Antigravity plugin: plan and accept in agy, hand implementation and review to your local Codex CLI as tracked jobs you can wait on, cancel, or resume.",
   "author": {"name": "liusheng22", "url": "https://github.com/liusheng22"},
   "homepage": "https://github.com/liusheng22/agy-codex",
