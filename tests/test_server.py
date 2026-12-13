@@ -1043,8 +1043,9 @@ class ServerTest(unittest.TestCase):
 
     def test_notifications_and_live_views(self):
         def watch(*args):
+            # watch.py writes UTF-8 bytes directly; decode as UTF-8 on every platform.
             return subprocess.check_output([sys.executable, str(SERVER.with_name("watch.py")), *args],
-                                           env=self.env, text=True, timeout=3)
+                                           env=self.env, text=True, encoding="utf-8", timeout=3)
 
         job = self.start("monitor", model="fixture", effort="low")
         deadline = time.monotonic() + 5
