@@ -1,5 +1,15 @@
 # Changelog
 
+## v2.8.0
+
+- The status line now shows and counts only current workspace jobs by default. Use `--all` for a global count and a labeled fallback to another project. Without a workspace, all jobs count. POSIX readers wait up to 50 ms for delayed or split stdin JSON. Share `AGY_CODEX_STATE_DIR` and any custom `AGY_CODEX_CONFIG` with the MCP server to keep jobs and `show_steps` in sync.
+- The status line now shows a spinner, parallel job count and available model/effort. It fits wide text to `terminal_width`, prefers stage notes over commands and marks quiet periods from 30 seconds. Event counts are hidden by default. Enable them globally with `agy-codex-config set --show-steps` or `"show_steps": true` in the user JSON. Changes apply on the next refresh.
+- Integrated the interactive agy 1.5.30 status line. Set `statusLine` to `{"type":"command","command":"agy-codex-statusline","enabled":true,"stack_with_default":true}` for the Python package. The [native plugin example](examples/agy-cli-setup.md) uses the installed script. The line prefers current workspace jobs, shows the active count for parallel jobs and stays silent when idle.
+- Added hot-reloaded user and project settings, per-field sources and `agy-codex-config`. Linked worktrees inherit repository rules.
+- Added local progress summaries, command and stage previews, usage metadata, MCP progress tokens and a shared live view for `agy-codex-watch` and `agy-codex-statusline`.
+- Audited all observed paths before limiting file lists to 200. Concurrent write checks now include additional roots. Managed read jobs report attributable worktrees.
+- Added cursor gap reporting, batch failure groups, recovery context, option-like session ID rejection and project diagnostics with directory and sandbox checks.
+
 ## v2.7.0
 
 - Execution limits are resolved per job: `start_codex.timeout` wins, otherwise `AGY_CODEX_TIMEOUT` or `CODEX_EXECUTOR_TIMEOUT`. An invalid value now fails fast and names the variable instead of raising later during execution.
