@@ -16,12 +16,14 @@ try:
 except ImportError:  # Python 3.9 and 3.10
     tomllib = None
 
-try:  # Installed as the agy_codex package
-    from .execute import (APPLY_SANDBOX, config_path, env_value, invalid_timeout_message,
-                          resolve_execution_timeout, resolve_max_wait, supports_review)
-except ImportError:  # Executed directly as scripts/doctor.py
-    from execute import (APPLY_SANDBOX, config_path, env_value, invalid_timeout_message,
-                         resolve_execution_timeout, resolve_max_wait, supports_review)
+if __package__:
+    from .config import config_path, env_value, invalid_timeout_message, resolve_settings
+    from .execute import APPLY_SANDBOX, supports_review
+    from .ledger import state_directory
+else:
+    from config import config_path, env_value, invalid_timeout_message, resolve_settings
+    from execute import APPLY_SANDBOX, supports_review
+    from ledger import state_directory
 
 
 def run_probe(*command, stderr=subprocess.DEVNULL):
@@ -137,7 +139,16 @@ def credential_state(codex):
     }
 
 
-def diagnose():
+def directory_check(path, *, allow_missing=False):
+    if path is None:
+        return {"path": None, "writable": None}
+    parent = path
+    while allow_missing and not parent.exists() and parent != parent.parent:
+        parent = parent.parent
+    return {"path": str(path), "writable": parent.is_dir() and os.access(parent, os.W_OK | os.X_OK)}
+
+
+def diagnose(workdir=None):
     python_ok = sys.version_info >= (3, 9)
     codex = shutil.which(env_value("BIN", "codex"))
     codex_version = version(codex)
@@ -151,9 +162,22 @@ def diagnose():
     agy = shutil.which("agy")
     agy_version = version(agy)
     registered = registration(agy)
-    wait_seconds, wait_source = resolve_max_wait()
-    timeout_seconds, timeout_source = resolve_execution_timeout()
+    path = Path(workdir or Path.cwd()).expanduser().resolve()
+    settings = resolve_settings(path)
+    wait_seconds, wait_source = settings["max_wait_seconds"], settings["max_wait_source"]
+    timeout_seconds, timeout_source = settings["timeout_seconds"], settings["timeout_source"]
     advice = []
+    temp = next((os.getenv(name) for name in ("TMPDIR", "TEMP", "TMP") if os.getenv(name)), None)
+    directories = {"temp": directory_check(Path(temp or (r"C:\TEMP" if os.name == "nt" else "/tmp"))),
+                   "ledger": directory_check(state_directory(), allow_missing=True)}
+    for name, check in directories.items():
+        if check["writable"] is False:
+            advice.append(f"Check permissions for the {name} directory: {check['path']}")
+    if APPLY_SANDBOX == "danger-full-access":
+        advice.append("danger-full-access disables sandbox restrictions for apply jobs. "
+                      "Use workspace-write unless unrestricted access is intentional.")
+    if registered["plugin"] and not registered["mcp"]:
+        advice.append("The plugin bundles its MCP server. A separate MCP registration is optional.")
     if timeout_seconds is None:
         advice.append(invalid_timeout_message(timeout_source))
     if not python_ok:
@@ -174,7 +198,7 @@ def diagnose():
                       "Check `codex login status` or your model provider's credentials.")
     if auth["config_status"] == "parser-unavailable":
         advice.append("Provider configuration detection requires Python 3.11 or newer.")
-    if not agy_version:
+    if not agy_version and not registered["plugin"]:
         advice.append("For Antigravity, install agy and confirm agy --version works.")
     elif not any(registered.values()):
         advice.append("For Antigravity, check agy plugin list and agy mcp list. "
@@ -188,6 +212,8 @@ def diagnose():
                       "apply_sandbox": APPLY_SANDBOX},
             "credentials": auth,
             "agy": {"path": agy, "version": agy_version, "registration": registered},
+            "config": {"workdir": str(path), **settings},
+            "directories": directories,
             "limits": {"max_wait_seconds": wait_seconds, "source": wait_source,
                        "timeout_seconds": timeout_seconds, "timeout_source": timeout_source,
                        "config": str(config_path())},
@@ -199,8 +225,9 @@ def diagnose():
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--json", action="store_true", help="Print machine-readable diagnostics.")
+    parser.add_argument("--workdir", type=Path, help="Show settings for this project.")
     args = parser.parse_args()
-    report = diagnose()
+    report = diagnose(args.workdir)
     if args.json:
         print(json.dumps(report, ensure_ascii=False, indent=2))
     else:
@@ -208,6 +235,12 @@ def main():
         print("Core checks", "passed" if report["ok"] else "failed")
         print("Python", checks["python"]["version"])
         print("Apply sandbox", checks["codex"]["apply_sandbox"])
+        settings = checks["config"]
+        print("Project", settings["workdir"])
+        for key in ("model", "effort", "profile"):
+            print(key, settings[key] or "-", settings[key + "_source"])
+        for name, check in checks["directories"].items():
+            print(name, check["path"], "writable", check["writable"])
         limits = checks["limits"]
         print(f"Wait window {limits['max_wait_seconds']}s  ({limits['source']})")
         timeout = limits["timeout_seconds"]

@@ -2,13 +2,17 @@
 
 在 Antigravity (`agy`) 中，用户要求实施或指定 Codex 审查项目时，按已安装的 `agy-codex` Skill 交接。纯问答和仅要方案的请求在当前会话完成。交接和汇报沿用用户语言，写清相关文件、约束和验收条件。截图通过 `images` 传入本地路径，并在任务中描述需要核对的细节。
 
+模型、档位、配置档案和时限按显式参数、用户配置中的项目规则、全局值、环境变量逐项解析。不要在项目中写入执行器配置。
+
 调用 `start_codex` 并保存 `job_id`。只读审查可以并行。Git 实施前检查已有改动和工作树，多个独立写任务优先各传 `worktree: true`。按返回的 `worktree_path` 核查、整合并测试。原目录并发写入时用 `allow_concurrent: true` 并为每个任务声明互不重叠的 `write_scope`。
 
 单任务用 `get_codex_result` 只传 `job_id`，静默等到结束或本次等待到期。并行任务优先用 `wait_codex_jobs`，默认等首个任务结束，后续只传剩余编号。要等全部任务可传 `wait_all: true`。仅在用户要求实时进度或疑似停滞时，用 `wait_seconds: 0` 配合 `include_progress: true` 或进度游标。
 
 可由轻量子 Agent 派发任务、静默轮询、运行约定测试并收集关键差异片段。主会话负责规划、检查关键差异与实际行为，并决定是否验收。验收发现缺口时，用返回的 `session_id` 继续返工。用户叫停时用 `cancel_codex`，检查部分改动。
 
-v2.2.0 的 `files_changed` 合并文件事件和 Git 或目录快照，包含 shell 写入。检查 `scope_violations` 中的越界路径。若有 `files_changed_complete: false`，补查工作目录；若有 `files_changed_shared_workdir: true`，核对并发改动的归属。
+阶段变化时用一行播报 `progress_summary`。疑似停滞时对比 `idle_seconds`、`progress_seq`、当前命令时长和最近说明。批量任务结束后检查 `all_succeeded`。
+
+`files_changed` 合并文件事件和 Git 或目录快照，包含 shell 写入。检查 `scope_violations` 中的越界路径。若有 `files_changed_complete: false`，补查工作目录；若有 `files_changed_shared_workdir: true`，核对并发改动的归属。
 
 MCP 重启、`/compact` 或 `agy --resume` 后，沿用同一 `AGY_CODEX_STATE_DIR`。用 `list_codex_jobs` 和 `get_codex_result` 从 `<job_id>.jsonl` 找回最终结果或 `interrupted` 状态。检查已有修改，再用记录中的 `session_id` 续接剩余工作。
 

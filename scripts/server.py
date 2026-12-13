@@ -16,26 +16,36 @@ from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from pathlib import Path
 
-try:  # Installed as the agy_codex package
-    from .execute import (APPLY_SANDBOX, DEFAULT_EFFORT, DEFAULT_MODEL, DEFAULT_PROFILE, EFFORTS,
-                          SANDBOX, WINDOWS_CANCEL_FILE, WindowsProcessCleanupError, config_path,
-                          env_value, git_head, git_root, invalid_timeout_message, resolve_execution_timeout,
-                          resolve_max_wait, review_selection, stop_child)
-    from .ledger import Ledger, StoredJob, utc_now
+if __package__:
+    from .config import (EFFORTS, config_path, git_root, invalid_timeout_message, resolve_max_wait,
+                         resolve_settings, show_steps_enabled)
+    from .execute import (APPLY_SANDBOX, SANDBOX, WINDOWS_CANCEL_FILE, WindowsProcessCleanupError,
+                          git_head, limit_files, review_selection, stop_child)
+    from .ledger import Ledger, StoredJob, progress_detail, progress_summary, utc_now
     from .version import VERSION
-except ImportError:  # Executed directly as scripts/server.py
-    from execute import (APPLY_SANDBOX, DEFAULT_EFFORT, DEFAULT_MODEL, DEFAULT_PROFILE, EFFORTS,
-                         SANDBOX, WINDOWS_CANCEL_FILE, WindowsProcessCleanupError, config_path,
-                         env_value, git_head, git_root, invalid_timeout_message, resolve_execution_timeout,
-                         resolve_max_wait, review_selection, stop_child)
-    from ledger import Ledger, StoredJob, utc_now
+else:
+    from config import (EFFORTS, config_path, git_root, invalid_timeout_message, resolve_max_wait,
+                        resolve_settings, show_steps_enabled)
+    from execute import (APPLY_SANDBOX, SANDBOX, WINDOWS_CANCEL_FILE, WindowsProcessCleanupError,
+                         git_head, limit_files, review_selection, stop_child)
+    from ledger import Ledger, StoredJob, progress_detail, progress_summary, utc_now
     from version import VERSION
 
 
-MAX_WAIT_SECONDS, MAX_WAIT_SOURCE = resolve_max_wait()
-DEFAULT_WAIT_SECONDS = MAX_WAIT_SECONDS
-WAIT_SECONDS = {"type": "integer", "minimum": 0, "maximum": MAX_WAIT_SECONDS,
-                "default": DEFAULT_WAIT_SECONDS}
+WAIT_SECONDS = {"type": "integer", "minimum": 0}
+
+
+def tool_catalog():
+    limit, _ = resolve_max_wait()
+    catalog = []
+    for entry in TOOLS:
+        schema = entry["inputSchema"]
+        props = schema["properties"]
+        if "wait_seconds" in props:
+            wait = {**WAIT_SECONDS, "maximum": limit, "default": limit}
+            schema = {**schema, "properties": {**props, "wait_seconds": wait}}
+        catalog.append({**entry, "inputSchema": schema})
+    return catalog
 
 
 def tool(name, description, properties, required=(), annotations=None):
@@ -53,6 +63,11 @@ def tool(name, description, properties, required=(), annotations=None):
 STRING = {"type": "string", "minLength": 1, "pattern": r"\S"}
 STRINGS = {"type": "array", "items": STRING}
 FLAG = {"type": "boolean", "default": False}
+INCLUDE_PROGRESS = {
+    **FLAG,
+    "description": "Defaults to false. Omit during normal polling. Each running job already includes "
+                   "progress_summary. Set true only to inspect raw events for a suspected stall.",
+}
 TOOLS = [
     tool("start_codex", "Start a local Codex task and return its job ID. Use mode=review to run codex exec review against uncommitted changes, a base branch, a single commit, or with a custom prompt.", {
         "workdir": {**STRING, "description": "Absolute path to the project directory."},
@@ -82,12 +97,15 @@ TOOLS = [
         "idempotentHint": False,
         "openWorldHint": True,
     }),
-    tool("get_codex_result", "Get a job result or wait for completion or progress after a cursor.", {
+    tool("get_codex_result", "For normal polling, pass only job_id. Running responses already include "
+         "progress_summary. Use include_progress or after_progress only to investigate a suspected stall "
+         "or explicitly inspect detailed events.", {
         "job_id": STRING,
         "wait_seconds": WAIT_SECONDS,
         "after_progress": {"type": "integer", "minimum": 0,
-                           "description": "Last observed progress sequence number."},
-        "include_progress": {**FLAG, "description": "Include detailed progress events and file lists while running."},
+                           "description": "Omit during normal polling. With this cursor, any new event wakes "
+                                          "the poll before completion. Use only for incremental live diagnostics."},
+        "include_progress": INCLUDE_PROGRESS,
     }, ("job_id",), {
         "title": "Get Codex result",
         "readOnlyHint": True,
@@ -114,11 +132,12 @@ TOOLS = [
         "idempotentHint": True,
         "openWorldHint": False,
     }),
-    tool("wait_codex_jobs", "Wait for any or all listed jobs to finish.", {
+    tool("wait_codex_jobs", "Wait for any or all listed jobs to finish. For normal polling, pass only job_ids. "
+         "Each running snapshot includes progress_summary. Omit include_progress unless diagnosing a stall.", {
         "job_ids": {**STRINGS, "minItems": 1, "description": "Job IDs to wait for."},
         "wait_seconds": WAIT_SECONDS,
         "wait_all": {**FLAG, "description": "Wait until all listed jobs finish instead of waking on the first completion."},
-        "include_progress": {**FLAG, "description": "Include detailed progress events and file lists for running jobs."},
+        "include_progress": INCLUDE_PROGRESS,
     }, ("job_ids",), {
         "title": "Wait for Codex jobs",
         "readOnlyHint": True,
@@ -162,15 +181,10 @@ def validate_arguments(name, arguments):
     for key, value in arguments.items():
         if key not in schema["properties"]:
             raise ValueError(f"Unknown argument: {key}")
-        try:
-            validate_value(key, value, schema["properties"][key])
-        except ValueError as exc:
-            if key == "wait_seconds" and "at most" in str(exc):
-                raise ValueError(
-                    f"{exc} Configure max_wait_seconds in {config_path()} "
-                    "or set AGY_CODEX_MAX_WAIT, then restart the agy session."
-                ) from None
-            raise
+        validate_value(key, value, schema["properties"][key])
+        if key == "wait_seconds" and value > (limit := resolve_max_wait()[0]):
+            raise ValueError(f"wait_seconds must be at most {limit}. Configure max_wait_seconds in "
+                             f"{config_path()} (no restart needed) or set AGY_CODEX_MAX_WAIT.")
 
 
 MAX_FINISHED_JOBS = 100
@@ -185,6 +199,19 @@ def paths_overlap(a, b):
     return a == b or a in b.parents or b in a.parents
 
 
+def write_roots_overlap(a, b):
+    if a == b:
+        return True
+    if not paths_overlap(a, b):
+        return False
+    # A linked checkout may physically live below the main checkout.
+    if (a / ".git").exists() and (b / ".git").exists():
+        common = git_root(a, "--git-common-dir")
+        if common and common == git_root(b, "--git-common-dir"):
+            return False
+    return True
+
+
 class ConcurrentWriteError(ValueError):
     def __init__(self, job_id, reason, message):
         super().__init__(message)
@@ -193,9 +220,11 @@ class ConcurrentWriteError(ValueError):
 
 
 class Job:
-    def __init__(self, workdir, task, selection, session_id, worktree, write_scope, argv, write_root):
+    def __init__(self, workdir, task, selection, session_id, worktree, write_scope, argv, write_roots,
+                 has_add_dirs):
         self.workdir = workdir
-        self.write_root = write_root
+        self.write_roots = write_roots
+        self.has_add_dirs = has_add_dirs
         self.task_preview = task.strip()[:120]
         self.selection = selection
         self.requested_session = self.session_id = session_id
@@ -203,7 +232,11 @@ class Job:
         self.worktree_path = None
         self.write_scope = write_scope
         self.shared_workdir_write = False
-        self.started = time.monotonic()
+        self.started_at = utc_now()
+        self.started = self.last_event_monotonic = time.monotonic()
+        self.commands = {}
+        self.last_command = None
+        self.last_note = None
         self.finished = None
         self.result = None
         self.stopping = False
@@ -213,6 +246,7 @@ class Job:
         self.windows_tree_stopped = False
         self.events = deque(maxlen=200)
         self.files = {}
+        self.file_count = 0
         self.record = None
         stderr = tempfile.TemporaryFile()
         try:
@@ -238,7 +272,9 @@ class Job:
                     self.record = ledger.create(
                         self.job_id, workdir=str(workdir), selection=selection, worktree=worktree,
                         write_scope=list(map(str, write_scope)), task_preview=self.task_preview,
-                        pid=self.process.pid, started_at=utc_now(), session_id=session_id,
+                        pid=self.process.pid, server_pid=os.getpid(), started_at=self.started_at,
+                        session_id=session_id, effective_workdir=str(workdir),
+                        ephemeral=selection["ephemeral"], resumable=selection["resumable"],
                     )
                 except FileExistsError:
                     continue
@@ -265,10 +301,32 @@ class Job:
     def record_files(self, paths):
         if isinstance(paths, list):
             for path in paths:
-                if len(self.files) >= 200:
-                    break
                 if isinstance(path, str):
                     self.files[path] = None
+
+    def record_progress(self, progress, file_count):
+        seq = self.events[-1]["seq"] + 1 if self.events else 1
+        self.last_event_monotonic = time.monotonic()
+        self.events.append({**progress, "seq": seq, "at": utc_now()})
+        kind = progress.get("kind")
+        command = progress.get("command_preview") or progress.get("command")
+        key = progress.get("command_id") or command
+        if kind == "command_started" and command:
+            self.commands[key] = (command, self.last_event_monotonic)
+        elif kind == "command_finished":
+            started = self.commands.pop(key, None)
+            if not command and started:
+                command = started[0]
+            if command:
+                code = progress.get("exit_code")
+                self.last_command = f"{command} (exit {code})" if code is not None else command
+        elif kind in ("agent_message", "reasoning", "plan", "todo_list") and progress.get("text"):
+            self.last_note = progress["text"]
+        self.record_session(progress.get("session_id"))
+        self.record_files(progress.get("files"))
+        self.file_count = max(self.file_count, len(self.files), file_count if type(file_count) is int else 0)
+        ledger.publish(jobs.values())
+        changed.notify_all()
 
     def record_session(self, session_id):
         if session_id and session_id != self.session_id:
@@ -304,12 +362,7 @@ class Job:
                     progress = event.get("progress")
                     if isinstance(progress, dict):
                         with changed:
-                            seq = self.events[-1]["seq"] + 1 if self.events else 1
-                            at = utc_now()
-                            self.events.append({**progress, "seq": seq, "at": at})
-                            self.record_session(progress.get("session_id"))
-                            self.record_files(progress.get("files"))
-                            changed.notify_all()
+                            self.record_progress(progress, event.get("files_changed_count"))
                     elif event.get("status") in ("completed", "failed", "cancelled", "timeout"):
                         if event["status"] == "completed" and not isinstance(event.get("summary"), str):
                             continue
@@ -353,15 +406,19 @@ class Job:
                 self.record_files(result["files_changed"])
             if result.get("worktree_path"):
                 self.worktree_path = Path(result["worktree_path"])
+                result["effective_workdir"] = str(self.worktree_path)
             if self.files:
                 result["files_changed"] = list(self.files)
                 if self.write_scope:
                     violations = self.audit_scope()
                     if violations:
                         result["scope_violations"] = violations
+                limit_files(result)
+                self.files = dict.fromkeys(result["files_changed"])
             if self.shared_workdir_write:
                 result["files_changed_shared_workdir"] = True
             self.result = result
+            ledger.publish(jobs.values(), force=True)
             self.finished = time.monotonic()
             ledger.append(self.record, "finished", result=result, session_id=self.session_id,
                           elapsed_seconds=self.elapsed(), finished_at=utc_now())
@@ -404,34 +461,62 @@ class Job:
             cursor is not None and self.events and self.events[-1]["seq"] > cursor
         )
 
+    def running_snapshot(self):
+        now = time.monotonic()
+        last = self.events[-1] if self.events else {}
+        row = {"status": "running", "elapsed_seconds": self.elapsed(),
+               "idle_seconds": int(now - self.last_event_monotonic),
+               "progress_seq": last.get("seq", 0), "last_progress_kind": last.get("kind"),
+               "job_id": self.job_id, "session_id": self.session_id}
+        if self.commands:
+            command, since = next(reversed(self.commands.values()))
+            row.update(active_command=command, active_command_seconds=int(now - since))
+        if self.last_command:
+            row["last_command"] = self.last_command
+        if self.last_note:
+            row["last_note"] = self.last_note
+        if self.file_count:
+            row["files_changed_count"] = self.file_count
+        summary = progress_summary(row, show_steps=show_steps_enabled())
+        return {"progress_summary": summary, **row}
+
+    def active_row(self):
+        row = self.running_snapshot()
+        for key in ("model", "effort", "active_command", "last_note"):
+            row.setdefault(key, self.selection.get(key))
+        row.update(workdir=str(self.workdir), started_at=self.started_at, server_pid=os.getpid(),
+                   updated_at=time.time(), files_changed_count=self.file_count,
+                   progress_events=list(self.events)[-8:])
+        return row
+
     def snapshot(self, cursor=None, include_progress=False):
-        snapshot = {"job_id": self.job_id, "elapsed_seconds": self.elapsed()}
-        if self.session_id is not None:
-            snapshot["session_id"] = self.session_id
         detailed = include_progress or cursor is not None
-        if self.result is None and not detailed:
-            if self.events:
-                snapshot["progress_seq"] = self.events[-1]["seq"]
-                snapshot["last_progress_kind"] = self.events[-1]["kind"]
+        if self.result is None:
+            view = self.running_snapshot()
+            if not detailed:
+                return view
+            view.update(self.selection)
             if self.files:
-                snapshot["files_changed_count"] = len(self.files)
-            return {**snapshot, "status": "running"}
+                view["files_changed"] = list(self.files)[:200]
+                if self.file_count > len(view["files_changed"]):
+                    view.update(files_changed_truncated=True, files_changed_complete=False)
+        else:
+            view = {**self.selection, **self.result, "job_id": self.job_id, "elapsed_seconds": self.elapsed()}
+            if self.session_id is not None:
+                view["session_id"] = self.session_id
+        if detailed:
+            view.update(progress_detail(self.events, cursor))
+            if self.events:
+                view["last_progress"] = self.events[-1]
+        return view
 
-        if detailed and self.events:
-            snapshot["last_progress"] = self.events[-1]
-        if cursor is not None:
-            snapshot["progress_events"] = [e for e in self.events if e["seq"] > cursor][-20:]
-        elif include_progress:
-            snapshot["progress_events"] = list(self.events)[-20:]
-        if self.files:
-            snapshot["files_changed"] = list(self.files)
-        return {**self.selection, **(self.result or {"status": "running"}), **snapshot}
 
-
-def start_codex(workdir, task=None, mode="read", model=DEFAULT_MODEL, effort=DEFAULT_EFFORT,
-                profile=DEFAULT_PROFILE, timeout=None, session_id=None, ephemeral=False,
+def start_codex(workdir, task=None, mode="read", model=None, effort=None,
+                profile=None, timeout=None, session_id=None, ephemeral=False,
                 images=(), worktree=False, add_dirs=(), allow_concurrent=False, write_scope=None,
                 review_base=None, review_commit=None, review_custom=False):
+    if session_id is not None and session_id.lstrip().startswith("-"):
+        raise ValueError("session_id cannot start with '-'.")
     if worktree and ephemeral:
         raise ValueError("worktree cannot be combined with ephemeral.")
     if write_scope is not None and mode != "apply":
@@ -453,7 +538,9 @@ def start_codex(workdir, task=None, mode="read", model=DEFAULT_MODEL, effort=DEF
     if not path.is_absolute() or not path.is_dir():
         raise ValueError("workdir must be an absolute path to an existing directory.")
     path = path.resolve()
-    selection = {"mode": mode}
+    settings = resolve_settings(path, model=model, effort=effort, profile=profile, timeout=timeout)
+    selection = {"mode": mode, "workdir": str(path), "effective_workdir": str(path),
+                 "ephemeral": ephemeral, "resumable": not ephemeral and mode != "review"}
     if mode == "apply" and APPLY_SANDBOX == "danger-full-access":
         selection["sandbox"] = APPLY_SANDBOX
     argv = [sys.executable, str(Path(__file__).with_name("execute.py")), "--stream",
@@ -468,19 +555,20 @@ def start_codex(workdir, task=None, mode="read", model=DEFAULT_MODEL, effort=DEF
             argv.append("--review-custom")
         selection.update(review_selection(task, review_base=review_base, review_commit=review_commit,
                                           review_custom=review_custom))
-    for key, value in (("model", model), ("effort", effort), ("profile", profile)):
+    for key in ("model", "effort", "profile"):
+        value = settings[key]
         if value is not None:
             validate_value(key, value, SCHEMAS["start_codex"]["properties"][key])
             selection[key] = value
+            selection[key + "_source"] = settings[key + "_source"]
             argv.append(f"--{key}={value}")
     if session_id is not None:
         argv.append(f"--session-id={session_id}")
-    effective_timeout, timeout_source = resolve_execution_timeout(timeout)
+    effective_timeout, timeout_source = settings["timeout_seconds"], settings["timeout_source"]
     if effective_timeout is None:
         raise ValueError(invalid_timeout_message(timeout_source))
     selection.update(timeout_seconds=effective_timeout, timeout_source=timeout_source)
-    if timeout is not None:
-        argv.extend(["--timeout", str(timeout)])
+    argv.extend(["--timeout", str(effective_timeout), f"--resolved-timeout-source={timeout_source}"])
     if ephemeral:
         argv.append("--ephemeral")
     if worktree:
@@ -505,13 +593,12 @@ def start_codex(workdir, task=None, mode="read", model=DEFAULT_MODEL, effort=DEF
             if not any(entry.is_relative_to(root) for root in roots):
                 raise ValueError(f"write_scope path is outside workdir and add_dirs: {entry}")
 
-    write_root = None
-    if mode == "apply" and not worktree:
-        try:
-            write_root = (git_root(path) or path).resolve()
-        except OSError:
-            write_root = path
-    warn_git = write_root is not None and allow_concurrent and git_head(path)
+    selection["write_scope"] = list(map(str, scope))
+    write_roots = set()
+    if mode == "apply":
+        for root in roots[1:] if worktree else roots:
+            write_roots.add(git_root(root) or root)
+    warn_git = mode == "apply" and not worktree and allow_concurrent and git_head(path)
     with jobs_lock:
         peers = []
         for job in jobs.values():
@@ -520,9 +607,9 @@ def start_codex(workdir, task=None, mode="read", model=DEFAULT_MODEL, effort=DEF
             if session_id is not None and session_id in (job.requested_session, job.session_id):
                 raise ValueError(f"Session {session_id} is in use by job {job.job_id}. "
                                  "Wait for it to finish or use cancel_codex.")
-            if write_root is None or write_root != job.write_root:
+            if not any(write_roots_overlap(a, b) for a in write_roots for b in job.write_roots):
                 continue
-            if not job.write_scope and (scope or not allow_concurrent):
+            if not job.write_scope and (scope or add_dirs or job.has_add_dirs or not allow_concurrent):
                 raise ConcurrentWriteError(
                     job.job_id, "blocking_job_unscoped",
                     f"Job {job.job_id} started an in-place write without write_scope. "
@@ -552,12 +639,14 @@ def start_codex(workdir, task=None, mode="read", model=DEFAULT_MODEL, effort=DEF
                 f"Job {job_id} is writing to this project. Pass allow_concurrent:true to use the "
                 "disjoint write_scope, use worktree:true, or wait for the active job to finish.",
             )
-        job = Job(path, task, selection, session_id, worktree, scope, argv, write_root)
+        job = Job(path, task, selection, session_id, worktree, scope, argv, write_roots, bool(add_dirs))
         for peer in peers:
             peer.shared_workdir_write = job.shared_workdir_write = True
         jobs[job.job_id] = job
         prune_finished()
-        response = {**job.selection, **job.snapshot()}
+        ledger.publish(jobs.values(), force=True)
+        changed.notify_all()
+        response = {**job.snapshot(), **job.selection}
         if warn_git:
             response["warning"] = "Git repository detected; prefer worktree:true for isolated parallel writes."
         return response
@@ -577,17 +666,58 @@ def lookup(job_id):
     return job
 
 
-def blocking_poll(predicate, build_response, wait_seconds, refresh=False):
+class Progress:
+    def __init__(self, targets, token):
+        self.targets = targets
+        self.token = token
+        self.last = time.monotonic()
+        self.count = 0
+        self.sequences = {}
+
+    def update(self, now):
+        messages = []
+        for job in self.targets:
+            seq = job.events[-1]["seq"] if job.events else 0
+            if self.sequences.get(job.job_id, 0) == seq and now - self.last < 15:
+                continue
+            self.sequences[job.job_id] = seq
+            if job.result is None:
+                message = job.snapshot()["progress_summary"]
+            else:
+                message = job.result["status"]
+            messages.append(f"{job.job_id} {message}")
+        if messages:
+            self.last = now
+            self.count += 1
+            return {"progressToken": self.token, "progress": self.count, "message": " · ".join(messages)}
+
+
+def notify(params):
+    with stdout_lock:
+        print(json.dumps({"jsonrpc": "2.0", "method": "notifications/progress", "params": params}), flush=True)
+
+
+def blocking_poll(predicate, build_response, wait_seconds, refresh=False, progress=None):
     deadline = time.monotonic() + wait_seconds
     while not predicate():
-        remaining = deadline - time.monotonic()
+        now = time.monotonic()
+        remaining = deadline - now
         if remaining <= 0:
             break
+        if progress:
+            params = progress.update(now)
+            if params:
+                notify(params)
+            remaining = min(remaining, progress.last + 15 - now)
         changed.wait(min(0.5, remaining) if refresh else remaining)
     return build_response()
 
 
-def poll_targets(targets, ready, response, wait_seconds, poll):
+def poll_targets(targets, ready, response, wait_seconds, poll, token):
+    if wait_seconds is None:
+        wait_seconds = resolve_max_wait()[0]
+    if type(token) in (str, int, float) and wait_seconds > 0:
+        poll = partial(poll, progress=Progress(targets, token))
     external = [i for i, job in enumerate(targets) if isinstance(job, StoredJob) and job.result is None]
     if not external:
         return poll(ready, response, wait_seconds)
@@ -600,16 +730,16 @@ def poll_targets(targets, ready, response, wait_seconds, poll):
     return poll(refresh, response, wait_seconds, refresh=True)
 
 
-def get_codex_result(job_id, wait_seconds=DEFAULT_WAIT_SECONDS, after_progress=None,
-                     include_progress=False, *, poll=blocking_poll):
+def get_codex_result(job_id, wait_seconds=None, after_progress=None,
+                     include_progress=False, *, poll=blocking_poll, token=None):
     with changed:
         targets = [lookup(job_id)]
         return poll_targets(targets, lambda: targets[0].ready(after_progress),
-                            lambda: targets[0].snapshot(after_progress, include_progress), wait_seconds, poll)
+                            lambda: targets[0].snapshot(after_progress, include_progress), wait_seconds, poll, token)
 
 
-def wait_codex_jobs(job_ids, wait_seconds=DEFAULT_WAIT_SECONDS, wait_all=False,
-                    include_progress=False, *, poll=blocking_poll):
+def wait_codex_jobs(job_ids, wait_seconds=None, wait_all=False,
+                    include_progress=False, *, poll=blocking_poll, token=None):
     with changed:
         targets = [lookup(job_id) for job_id in dict.fromkeys(job_ids)]
         done = all if wait_all else any
@@ -617,12 +747,19 @@ def wait_codex_jobs(job_ids, wait_seconds=DEFAULT_WAIT_SECONDS, wait_all=False,
         def build_response():
             finished = [job.job_id for job in targets if job.result is not None]
             running = [job.job_id for job in targets if job.result is None]
-            return {"status": "running" if running else "completed", "all_done": not running,
+
+            def ids(*states):
+                return [job.job_id for job in targets if job.result and job.result["status"] in states]
+
+            return {"all_succeeded": len(ids("completed")) == len(targets),
+                    "failed_job_ids": ids("failed", "interrupted"), "timeout_job_ids": ids("timeout"),
+                    "cancelled_job_ids": ids("cancelled"),
+                    "status": "running" if running else "completed", "all_done": not running,
                     "finished_job_ids": finished, "running_job_ids": running,
                     "jobs": [job.snapshot(include_progress=include_progress) for job in targets]}
 
         return poll_targets(targets, lambda: done(job.result is not None for job in targets),
-                            build_response, wait_seconds, poll)
+                            build_response, wait_seconds, poll, token)
 
 
 def finish_stopping(job, deadline):
@@ -664,6 +801,7 @@ def list_codex_jobs(status="all", workdir=None):
         if not path.is_absolute():
             raise ValueError("workdir must be an absolute path.")
         path = path.resolve()
+        root = git_root(path)
     rows = []
     with jobs_lock:
         known = dict(jobs)
@@ -674,10 +812,17 @@ def list_codex_jobs(status="all", workdir=None):
                     known[record.stem] = stored
         for job in known.values():
             running = job.result is None
-            if ((path is not None and path != job.workdir) or (status == "running" and not running)
-                    or (status == "finished" and running)):
+            if (status == "running" and not running) or (status == "finished" and running):
                 continue
+            effective = Path((job.result or {}).get("effective_workdir", job.workdir))
+            if path is not None and path not in (job.workdir, effective):
+                if not root or not any(p.is_relative_to(root) and git_root(p) == root
+                                       for p in {job.workdir, effective}):
+                    continue
+            summary = job.snapshot()["progress_summary"] if running else job.result["status"]
             rows.append({"job_id": job.job_id, "status": "running" if running else job.result["status"],
+                         "effective_workdir": str(effective), "progress_summary": summary,
+                         "model": job.selection.get("model"), "effort": job.selection.get("effort"),
                          "mode": job.selection["mode"], "workdir": str(job.workdir),
                          "worktree": job.worktree, "session_id": job.session_id,
                          "elapsed_seconds": job.elapsed(), "task_preview": job.task_preview,
@@ -697,11 +842,11 @@ def dispatch(method, params, poll=blocking_poll):
         return {"protocolVersion": params.get("protocolVersion", "2025-03-26"),
                 "capabilities": {"tools": {}},
                 "serverInfo": {"name": "agy-codex", "version": VERSION},
-                "max_wait_seconds": MAX_WAIT_SECONDS}
+                "max_wait_seconds": resolve_max_wait()[0]}
     if method == "ping":
         return {}
     if method == "tools/list":
-        return {"tools": TOOLS}
+        return {"tools": tool_catalog()}
     if method == "tools/call":
         name = params.get("name")
         arguments = params.get("arguments", {})
@@ -711,7 +856,9 @@ def dispatch(method, params, poll=blocking_poll):
                         "cancel_codex": cancel_codex, "list_codex_jobs": list_codex_jobs,
                         "wait_codex_jobs": wait_codex_jobs}
             if name in ("get_codex_result", "wait_codex_jobs"):
-                arguments = {**arguments, "poll": poll}
+                meta = params.get("_meta")
+                token = meta.get("progressToken") if isinstance(meta, dict) else None
+                arguments = {**arguments, "poll": poll, "token": token}
             data = handlers[name](**arguments)
             if data is None:
                 return None  # The long-poll scheduler owns this response.
@@ -739,9 +886,9 @@ class LongPolls:
         self.thread = threading.Thread(target=self.run)
         self.thread.start()
 
-    def add(self, request_id, predicate, build_response, wait_seconds, refresh=False):
+    def add(self, request_id, predicate, build_response, wait_seconds, refresh=False, progress=None):
         # The caller holds changed from target lookup through registration.
-        self.pending.append((request_id, predicate, build_response, time.monotonic() + wait_seconds, refresh))
+        self.pending.append((request_id, predicate, build_response, time.monotonic() + wait_seconds, refresh, progress))
         changed.notify_all()
 
     def run(self):
@@ -749,21 +896,31 @@ class LongPolls:
             with changed:
                 if self.closed and not self.pending:
                     return
-                ready, waiting = [], []
+                ready, waiting, notifications = [], [], []
                 now = time.monotonic()
+                wake = []
+                if ledger.directory and any(job.result is None for job in jobs.values()):
+                    ledger.publish(jobs.values())
+                    wake.append(now + 1)
                 for entry in self.pending:
-                    request_id, predicate, build_response, deadline, refresh = entry
-                    if self.closed or predicate() or deadline <= now:
+                    request_id, predicate, build_response, deadline, refresh, progress = entry
+                    done = self.closed or predicate() or deadline <= now
+                    if progress and not self.closed:
+                        params = progress.update(now)
+                        if params:
+                            notifications.append(params)
+                        wake.append(progress.last + 15)
+                    if done:
                         ready.append((request_id, build_response()))
                     else:
                         waiting.append(entry)
+                        wake.append(min(deadline, now + 0.5) if refresh else deadline)
                 self.pending = waiting
-                if not ready:
-                    deadline = min((entry[3] for entry in waiting), default=None)
-                    if any(entry[4] for entry in waiting):
-                        deadline = min(deadline, now + 0.5)
-                    changed.wait(None if deadline is None else max(0, deadline - time.monotonic()))
+                if not ready and not notifications:
+                    changed.wait(max(0, min(wake) - time.monotonic()) if wake else None)
                     continue
+            for params in notifications:
+                notify(params)
             for request_id, data in ready:
                 send(request_id, result=tool_result(data))
 
@@ -835,6 +992,8 @@ def main():
                     print(f"Warning: {exc}", file=sys.stderr)
         finally:
             polls.close()
+            if jobs:
+                ledger.publish([], force=True)
 
 
 def finite_number(text):

@@ -19,7 +19,8 @@ else:
 LAUNCHER = Path(__file__).resolve().parents[1] / "scripts" / "execute.py"
 spec = importlib.util.spec_from_file_location("execute", LAUNCHER)
 execute = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(execute)
+with mock.patch.object(sys, "path", [str(LAUNCHER.parent), *sys.path]):
+    spec.loader.exec_module(execute)
 FAKE_CODEX = r'''
 import json
 import os
@@ -95,7 +96,7 @@ class ExecuteTests(unittest.TestCase):
         else:
             binary.chmod(0o755)
         self.env = {k: v for k, v in os.environ.items() if not k.startswith(("AGY_CODEX_", "CODEX_EXECUTOR_"))}
-        self.env.update(AGY_CODEX_BIN=str(binary), PYTHONUTF8="1")
+        self.env.update(AGY_CODEX_BIN=str(binary), PYTHONUTF8="1", XDG_CONFIG_HOME=str(self.root))
         self.env["GIT_CEILING_DIRECTORIES"] = str(self.root.parent)
         self.command = [sys.executable, str(LAUNCHER), "--workdir", str(self.workdir)]
 
@@ -105,8 +106,9 @@ class ExecuteTests(unittest.TestCase):
     def invoke(self, *flags, task="检查实现", expected=0, platform=None):
         command = self.command + list(flags)
         if platform:
-            bootstrap = ("import runpy, subprocess, sys, tempfile; sys.platform = sys.argv.pop(1); "
-                         "sys.argv.pop(0); runpy.run_path(sys.argv[0], run_name='__main__')")
+            bootstrap = ("import os, runpy, subprocess, sys, tempfile; sys.platform = sys.argv.pop(1); "
+                         "sys.argv.pop(0); sys.path.insert(0, os.path.dirname(sys.argv[0])); "
+                         "runpy.run_path(sys.argv[0], run_name='__main__')")
             command = [sys.executable, "-c", bootstrap, platform, *command[1:]]
         result = subprocess.run(command, cwd=self.root, input=task,
                                 encoding="utf-8", env=self.env, capture_output=True, timeout=10)
@@ -142,7 +144,7 @@ class ExecuteTests(unittest.TestCase):
             ("danger-full-access", "apply", "danger-full-access", False),
             ("danger-full-access", "read", "read-only", False),
             ("invalid", "apply", "workspace-write", True),
-            (" danger-full-access ", "apply", "workspace-write", True),
+            (" danger-full-access ", "apply", "danger-full-access", False),
         ]:
             with self.subTest(raw=raw, mode=mode):
                 if raw is not None:
@@ -320,6 +322,33 @@ class ExecuteTests(unittest.TestCase):
         (ab / "tracked").unlink()
         self.assertEqual(execute.select_worktree({a, ab}, ["tracked"], events), ab)
 
+    def test_worktree_attribution_without_apply_snapshot(self):
+        make_repo(self.workdir)
+        tree = self.root / "read-tree"
+        self.spec(git=[["worktree", "add", "--detach", str(tree)]],
+                  events=[item("started", "command_execution", command=f"cd '{tree}'"), COMPLETED])
+        result = self.invoke("--worktree")[0][-1]
+        self.assertEqual(result["worktree_path"], str(tree))
+        self.assertNotIn("files_changed", result)
+
+    def test_single_clean_worktree_without_path_in_events(self):
+        make_repo(self.workdir)
+        for mode in ("read", "apply"):
+            with self.subTest(mode=mode):
+                tree = self.root / f"clean-{mode}"
+                self.spec(git=[["worktree", "add", "--detach", str(tree)]], events=[COMPLETED])
+                result = self.invoke("--mode", mode, "--worktree")[0][-1]
+                self.assertEqual(result["worktree_path"], str(tree))
+                self.assertNotIn("files_changed", result)
+
+    def test_failed_job_does_not_claim_unrelated_worktree(self):
+        make_repo(self.workdir)
+        foreign = self.root / "foreign"
+        self.spec(git=[["worktree", "add", "--detach", str(foreign)]], events=[], exit=1)
+        result = self.invoke("--mode", "apply", "--worktree", expected=1)[0][-1]
+        self.assertNotIn("worktree_path", result)
+        self.assertIs(result["files_changed_complete"], False)
+
     def test_resume_with_options(self):
         for name in ("one.png", "two.png"):
             (self.workdir / name).touch()
@@ -471,8 +500,9 @@ class ExecuteTests(unittest.TestCase):
         progress = [event["progress"] for event in events]
         self.assertEqual(progress[:6], [
             {"kind": "session_started", "session_id": "actual"}, {"kind": "turn_started"},
-            {"kind": "command_started", "command": command[:200]},
-            {"kind": "command_finished", "command": command[:200], "exit_code": 3},
+            {"kind": "command_started", "command": command[:200], "command_preview": command[:80]},
+            {"kind": "command_finished", "command": command[:200],
+             "command_preview": command[:80], "exit_code": 3},
             {"kind": "mcp_tool_started", "server": "one", "tool": "two"},
             {"kind": "mcp_tool_finished", "tool": "combined"},
         ])
@@ -481,6 +511,67 @@ class ExecuteTests(unittest.TestCase):
         self.assertEqual(result["files_changed"], [str(self.workdir / p) for p in paths[:200]])
         self.assertEqual(result["session_id"], "actual")
         self.assertEqual(result["summary"], "last")
+
+        self.assertEqual(result["files_changed_count"], len(paths))
+        self.assertTrue(result["files_changed_truncated"])
+        self.assertFalse(result["files_changed_complete"])
+
+    def test_command_preview_skips_setup_only(self):
+        for command, expected in (
+            ("export GOWORK=off; go test ./internal/agent/...", "go test ./internal/agent/..."),
+            ("export GOWORK=off CC=/usr/bin/clang\ngo test ./...", "go test ./..."),
+            ("set -euo pipefail\ncd '/repo dir'\nexport X=1\ngo test ./...; echo done",
+             "go test ./...; echo done"),
+            ("s=backend/platform/storage/sqlite; go test ./$s", "go test ./$s"),
+            ("s='a;b' \t&& CI=1\nrtk test go test ./$s", "go test ./$s"),
+            ("s=path ; go test ./$s", "go test ./$s"),
+            ("s=path;", "s=path;"),
+            ("export A=1\nB=2;", "export A=1 B=2;"),
+            ("cd /repo && PYTHONDONTWRITEBYTECODE=1 rtk test python3 -m unittest", "python3 -m unittest"),
+            ("set -e; FOO=bar CI=1 rtk proxy pytest -q", "pytest -q"),
+            ("set -euo pipefail && cd '/repo a;b' && export FOO='a && b' BAR=2; go test", "go test"),
+            ("""bash -lc 'cd "/repo dir"; GOWORK=off rtk test go test ./...'""", "go test ./..."),
+            ("rtk proxy sh -lc 'set -e; CI=1 rtk test npm test'", "npm test"),
+            ("export FOO=1", "export FOO=1"),
+            ("export FOO=1;", "export FOO=1;"),
+            ("FOO=bar", "FOO=bar"),
+            ("echo 'cd /repo && ls'", "echo 'cd /repo && ls'"),
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(execute.command_preview(command), expected)
+
+    def test_native_progress_previews_and_usage(self):
+        for shell in ("/bin/bash", "/bin/zsh", "sh"):
+            for wrapper in ("rtk proxy", "rtk test"):
+                command = f"{shell} -lc '{wrapper} pytest -q'"
+                self.assertEqual(execute.command_preview(command), "pytest -q")
+        self.assertEqual(len(execute.command_preview("x" * 100)), 80)
+        usage = {"input_tokens": 100, "output_tokens": 3}
+        self.spec(events=[
+            item("completed", "agent_message", text="阶段一\n  完成 " + "a" * 160),
+            item("completed", "reasoning", summary=[{"text": "b" * 180}]),
+            item("updated", "todo_list", items=[{"text": "done", "completed": True}, {"text": "test"}]),
+            item("started", "plan", plan=[{"step": "check"}]),
+            item("completed", "collab_tool_call", tool="wait"),
+            dict(COMPLETED, usage=usage),
+        ])
+        *events, result = self.invoke("--stream")[0]
+        message, reasoning, todo, plan, collab = [e["progress"] for e in events]
+        self.assertEqual(message["text"], ("阶段一 完成 " + "a" * 160)[:140])
+        self.assertEqual(reasoning["text"], "b" * 120)
+        self.assertEqual((todo["text"], todo["total"], todo["completed"]), ("test", 2, 1))
+        self.assertEqual(plan["text"], "check")
+        self.assertEqual(collab, {"kind": "collab_tool_finished", "tool": "wait"})
+        self.assertEqual(result["usage"], usage)
+        self.assertIn("简短进展", self.invocation()["stdin"])
+        self.invoke("--session-id", "prior")
+        self.assertNotIn("简短进展", self.invocation()["stdin"])
+
+    def test_legacy_sandbox_warning_and_session_option(self):
+        self.env["CODEX_EXECUTOR_APPLY_SANDBOX"] = " invalid "
+        self.spec(events=[COMPLETED])
+        self.assertIn("CODEX_EXECUTOR_APPLY_SANDBOX", self.invoke("--mode", "apply")[1])
+        self.assertIn("session-id", self.invoke("--session-id=--last", expected=2)[1])
 
     def test_invalid_paths_and_binary(self):
         for flag, bad in (("--image", "."), ("--image", "absent"), ("--add-dir", "missing"),

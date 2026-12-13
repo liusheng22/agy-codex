@@ -37,7 +37,7 @@ flowchart LR
     X <--> W[Workspace or Git worktree]
 ```
 
-The client sends a self-contained task and an absolute project directory. In v2.2.0 the MCP server tracks each `job_id` in memory and saves a per-job `<job_id>.jsonl` record. Codex uses its local credentials, provider and model configuration. A persistent Codex `session_id` lets a later job continue the conversation.
+The client sends a self-contained task and an absolute project directory. The MCP server tracks each `job_id` in memory and saves a per-job `<job_id>.jsonl` record. Codex uses its local credentials, provider and model configuration. A persistent Codex `session_id` lets a later job continue the conversation.
 
 ## Requirements
 
@@ -155,10 +155,10 @@ For a screenshot review, add `"images":["/absolute/path/to/checkout.png"]` and n
 | --- | --- |
 | Independent reviews | Start multiple `mode: "read"` jobs on the same `workdir`. Each can run alongside an apply job. Pass their IDs together to `wait_codex_jobs`. |
 | Independent Git changes | Use a repository with at least one commit. Set `mode: "apply"` and `worktree: true` for each job. Review each returned `worktree_path` before integration. If several trees appear and events cannot identify the job's tree, inspect the worktrees manually. |
-| In-place edits | Give every writer disjoint `write_scope` paths before starting the first job. Include generated files and test outputs. Set `allow_concurrent: true` on each additional launch. If a running writer has no declared scope, wait for it to finish or use a separate Git worktree. Jobs that all omit a scope retain the previous opt-in behavior. |
+| In-place edits | Give every writer disjoint `write_scope` paths before starting the first job. Include generated files and test outputs. Set `allow_concurrent: true` on each additional launch. If a running writer has no declared scope, wait for it to finish or use a separate Git worktree. Jobs without `add_dirs` that all omit a scope retain the previous opt-in behavior. |
 | One task with independent parts | If the local Codex configuration supports native subagents, ask one Codex job to delegate specific parts and verify the combined result. The MCP client tracks the parent job. |
 
-The concurrency guard is local to one MCP server and treats subdirectories of a Git worktree as the same checkout. A given `session_id` can only have one active job on that server, including read-only jobs. Wait for the current turn to finish before resuming it.
+The concurrency guard is local to one MCP server and treats subdirectories of a Git worktree as the same checkout. Shared `add_dirs` also participate in write checks, even for managed worktrees. A given `session_id` can only have one active job on that server, including read-only jobs. Wait for the current turn to finish before resuming it.
 
 When the concurrency guard rejects a write, the response includes `blocking_job_id` and `reason`. An opt-in or missing-scope error can be retried with the requested parameters. If the active job lacks a scope or its scope overlaps yours, wait, use a separate Git worktree, or choose a genuinely disjoint scope where possible.
 
@@ -188,10 +188,10 @@ Use the installation diagnostic to check review support. If your Codex CLI lacks
 | Tool | Arguments | Result and use |
 | --- | --- | --- |
 | `start_codex` | Required `workdir` and mode-specific arguments below. | Starts a job and returns its `job_id`. |
-| `get_codex_result` | `job_id`, optional `wait_seconds` (0 up to the configured wait window, 55 by default — see [Environment](#environment)), `include_progress` (default `false`), `after_progress` (integer ≥ 0) | By default, waits for completion or expiry. A running reply gives ID, status, elapsed time and, when available, session ID, latest event sequence and kind, and changed-file count. A terminal reply includes launch parameters, result and reported file paths. `include_progress: true` adds up to 20 recent events and any reported paths. A cursor also wakes on new events and returns up to 20 events after it. Advance the cursor to `last_progress.seq`. |
-| `wait_codex_jobs` | Nonempty `job_ids`, optional `wait_seconds` (same limits), `wait_all` and `include_progress` (both default `false`) | Waits until any listed job finishes, all finish with `wait_all: true`, or the window expires. Returns `all_done`, finished and running IDs, and one snapshot per distinct ID in input order. Check individual statuses for failures, cancellations and timeouts. |
+| `get_codex_result` | `job_id`, optional `wait_seconds` (0 up to the configured wait window, 55 by default — see [Environment](#environment)), `include_progress` (default `false`), `after_progress` (integer ≥ 0) | By default, waits for completion or expiry. A running reply begins with `progress_summary` and gives ID, status, elapsed time and, when available, session ID, latest event sequence and kind, and changed-file count. A terminal reply includes launch parameters, result and reported file paths. `include_progress: true` adds up to 20 recent events and any reported paths. A cursor also wakes on new events and returns up to 20 events after it. On `progress_truncated`, check `oldest_available_seq` for a gap and use `next_cursor` while `has_more` is true. Otherwise advance to `last_progress.seq`. |
+| `wait_codex_jobs` | Nonempty `job_ids`, optional `wait_seconds` (same limits), `wait_all` and `include_progress` (both default `false`) | Waits until any listed job finishes, all finish with `wait_all: true`, or the window expires. Returns `all_done`, finished and running IDs, and one snapshot per distinct ID in input order. Check `all_succeeded`, `failed_job_ids`, `timeout_job_ids` and `cancelled_job_ids`. |
 | `cancel_codex` | `job_id` | Stops a running job. A repeated call on a finished job returns its result with `already_finished: true`. Inspect partial edits after cancellation. |
-| `list_codex_jobs` | Optional `status` (`all` by default, `running` or `finished`), optional absolute `workdir` | Lists live and persisted jobs with their IDs, statuses, working directories and task previews. Use a listed ID to inspect its result. |
+| `list_codex_jobs` | Optional `status` (`all` by default, `running` or `finished`), optional absolute `workdir` | Lists live and persisted jobs with their IDs, statuses, working directories and task previews. Filtering by checkout includes subdirectory jobs. Check `model`, `effort`, `progress_summary` and `effective_workdir` before resuming. |
 
 `start_codex` accepts the following fields.
 
@@ -210,7 +210,38 @@ Use the installation diagnostic to check review support. If your Codex CLI lacks
 | `allow_concurrent` | Opt into concurrent in-place writes in the same project. Default `false`. |
 | `write_scope` | Optional nonempty list of allowed files or directories for `apply`, for example `["src/parser", "tests/test_parser.py"]`. Paths may be new and must resolve inside `workdir` or an `add_dirs` root. The server checks for overlap at launch and reports observed out-of-scope edits in `scope_violations` at completion. |
 
-Apply results merge Codex file events with changes observed between Git or directory snapshots, including shell writes. `files_changed` contains up to 200 absolute paths, with event paths first. Git snapshots include dirty-file edits and changes between commits. Outside Git, scans skip dependency, cache and build directories. A scan exceeding 20,000 files falls back to events. `files_changed_complete: false` indicates a truncated or unavailable scan. When `files_changed_shared_workdir: true`, concurrent writers shared the directory and the observed changes and scope violations may include a peer's writes.
+Apply results merge Codex file events with changes observed between Git or directory snapshots, including shell writes. `files_changed` contains up to 200 absolute paths, with event paths first. The server audits all observed paths before truncation and reports `files_changed_count` and `files_changed_truncated: true` when the list is capped. Git snapshots include dirty-file edits and changes between commits. Outside Git, scans skip dependency, cache and build directories. A scan exceeding 20,000 files falls back to events. `files_changed_complete: false` indicates a truncated or unavailable scan. When `files_changed_shared_workdir: true`, concurrent writers shared the directory and the observed changes and scope violations may include a peer's writes.
+
+### Live progress and recovery
+
+The single-line summary uses native events and local Python code. Compare `idle_seconds`, `progress_seq`, `active_command_seconds` and `last_note` before treating a quiet command as stalled. Clients can send `params._meta.progressToken` on either wait tool to receive `notifications/progress` on changes and every 15 seconds of silence. A terminal result includes `usage` when Codex supplies it.
+
+With persistence enabled, servers share `active.json` in the jobs directory. It includes command and message previews and eight recent events per active job. Keep it private. Run `agy-codex-watch JOB_ID` to follow one job. The status line is empty when idle. From source, use `python3 scripts/watch.py --statusline`. For recovery check `resumable`, `effective_workdir` and `write_scope` before reusing a session.
+
+### Codex in the agy status line (v2.8.0)
+
+Tested in the interactive agy 1.5.30 CLI on macOS. After installing the native plugin, merge this entry into `~/.gemini/antigravity-cli/settings.json` and start a new session. Keep your other settings intact.
+
+~~~json
+{
+  "statusLine": {
+    "type": "command",
+    "command": "python3 \"$HOME/.gemini/config/plugins/agy-codex/scripts/watch.py\" --statusline",
+    "enabled": true,
+    "stack_with_default": true
+  }
+}
+~~~
+
+The built-in line stays visible. A typical update reads `⠋ Codex ×2 (model/high) · 1m45s · 3 files · Checking tests`. The spinner advances on refresh. The count appears for parallel jobs, followed by the selected job's model and effort when available. The summary shows the latest note, falling back to the active or last command. After 30 seconds without events it adds `(quiet 30s)`. Command and sequence fields remain available in JSON.
+
+The global JSON setting `"show_steps": true` adds an event count on the next refresh. It defaults to `false` and cannot be set under `projects`. Use `agy-codex-config set --show-steps` to enable it, `agy-codex-config set --no-show-steps` to disable it or `agy-codex-config unset show_steps` to reset it.
+
+The line uses `terminal_width` minus two columns, with a 40-column minimum and a 140-column fallback. Wide and fullwidth characters count as two columns. Truncated lines end with `…`. With no active jobs, disabled persistence or unreadable state, the command prints nothing and exits successfully. Use the same `AGY_CODEX_STATE_DIR` as the MCP server. If the server has a custom `AGY_CODEX_CONFIG`, set it for `statusLine` too so both use the same display settings, including `show_steps`.
+
+By default each agy window shows and counts only jobs in its workspace. The command reads `cwd` from stdin JSON, falling back to `workspace.current_dir` and `workspace.project_dir`. It prefers an exact directory match, then the same Git checkout, then a subdirectory. With no matches the line stays empty.
+
+Append `--all` to the status line command for a global count. It still prefers a local job. If none match, it shows the oldest job with a directory label such as `Codex [other-repo]`. Without a known workspace, both modes count all jobs and show the oldest without a label. On POSIX the command waits up to 50 ms for input. Print mode (`agy -p`) does not run the status line.
 
 ### Environment
 
@@ -230,15 +261,32 @@ The MCP server reads the following environment variables. An explicit tool argum
 | `AGY_CODEX_CONFIG` | Path to the user config file. Defaults to `$XDG_CONFIG_HOME/agy-codex/config.json` or `~/.config/agy-codex/config.json`. It lives outside the plugin, so upgrades keep it, and its `max_wait_seconds` takes precedence over the environment variable. |
 | `AGY_CODEX_MAX_WAIT` | Default and maximum seconds per poll, used when the config file has no value. Defaults to 55, range 1–300. Standard MCP clients often time out at 60 seconds. Hosts with longer request timeouts, such as agy, can use 120–150 seconds. |
 
-Set the wait window in the user config file and restart the client (start a new agy session) for it to take effect. The file survives plugin upgrades:
+### User and project settings
 
-```json
-{"max_wait_seconds": 100}
-```
+Edit the user JSON or use the commands below. Each call reads the current settings. A running job retains its launch choices. The original `{"max_wait_seconds": 100}` format still works.
+
+~~~sh
+agy-codex-config set --max-wait 100 --timeout 1800
+agy-codex-config set --workdir '~/Projects/**' --effort high
+agy-codex-config show --workdir "$PWD" --json
+agy-codex-config unset --workdir '~/Projects/**' effort
+agy-codex-doctor --workdir "$PWD" --json
+agy-codex-watch --once --json
+agy-codex-watch --interval 2 --workdir "$PWD"
+agy-codex-statusline
+~~~
+
+From source, run `python3 scripts/config.py` with the same subcommands. For each of `model`, `effort`, `profile` and `timeout`, precedence is explicit arguments, matching `projects` entries, global JSON values, `AGY_CODEX_*`, then `CODEX_EXECUTOR_*`. Start and terminal results include the source for each resolved field. The wait window is global. Unknown keys and security overrides are ignored with warnings.
+
+~~~json
+{"timeout": 1800, "projects": {"~/Projects/*": {"effort": "high"}, "~/Projects/demo": {"timeout": 0}}}
+~~~
+
+Project keys are absolute paths or patterns with optional home expansion. Exact matches precede deeper ancestors, then longer globs. `*` matches one component and `**` spans directories. A subdirectory or linked worktree can inherit the main repository's settings. The executor creates no project configuration files.
 
 Run the [installation diagnostic](#verify-the-installation) in the server's environment to see the polling window and default execution limit. Job start and terminal responses report the effective limit in `timeout_seconds` and its origin in `timeout_source`.
 
-When the model, effort or profile is omitted at both levels, Codex uses its own settings. With manual agy registration, place each `--env` before the server name. Replace the binary path with the output of `command -v codex` on your machine.
+When the model, effort or profile is unspecified, Codex uses its own settings. With manual agy registration, place each `--env` before the server name. Replace the binary path with the output of `command -v codex` on your machine.
 
 ```sh
 agy mcp add --env AGY_CODEX_BIN=/absolute/path/to/codex \
@@ -280,8 +328,8 @@ No, it is the opposite direction. Those plugins let Codex ask Antigravity for a 
 | --- | --- |
 | Client cannot see the tools | Reopen the client and check `agy plugin list` for Option A or `agy mcp list` for Option B. For a manual registration, verify the absolute script path and that the client can launch `python3`. |
 | Codex fails to start or authenticate | Run the doctor with the server's environment. Set `AGY_CODEX_BIN` if the client has a different `PATH`. Check your Codex provider settings and, for a login-based configuration, `codex login status`. |
-| A quiet `get_codex_result` call returns `running` | The wait window expired (55 seconds by default; configure `max_wait_seconds` in the user config file or `AGY_CODEX_MAX_WAIT`, then restart the client). Continue polling the same ID. For live progress or a suspected stall, use `wait_seconds: 0` with `include_progress: true`. A response contains at most 20 recent events. |
-| Client reconnects or loses the job ID | After an MCP restart or `agy --resume`, use the same state directory. Call `list_codex_jobs` and `get_codex_result` to recover the result and saved `session_id`. An unfinished record with a dead launcher is `interrupted`. Inspect partial edits before resuming remaining work. Only the owning server can cancel a running job. |
+| A quiet `get_codex_result` call returns `running` | The wait window expired (55 seconds by default; configure `max_wait_seconds` in the user config file or `AGY_CODEX_MAX_WAIT`). Continue polling the same ID. For live progress or a suspected stall, use `wait_seconds: 0` with `include_progress: true`. A response contains at most 20 recent events. |
+| Client reconnects or loses the job ID | After an MCP restart or `agy --resume`, use the same state directory. Call `list_codex_jobs` and `get_codex_result` to recover the result and saved `session_id`. An unfinished record with a dead server is `interrupted`. Inspect partial edits before resuming remaining work. Only the owning server can cancel a running job. |
 | Job returns `timeout` | The job reached its execution limit. Inspect partial edits and check `timeout_seconds` and `timeout_source`. To continue, start a new job with the saved `session_id`, the effective workdir and a suitable `timeout`. |
 | Job is cancelled | Inspect the actual files and the latest result before asking Codex to finish the remaining work. |
 | Worktree, resume or image option fails | Check `codex exec --help`, `codex exec resume --help` and the doctor's feature results for the selected binary. Verify the Git working directory, saved session ID or local image path as appropriate. |

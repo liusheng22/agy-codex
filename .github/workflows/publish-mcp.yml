@@ -17,6 +17,39 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v5
 
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Verify release versions against tag
+        run: |
+          python3 -B - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          from scripts.version import VERSION
+
+          tag = os.environ["GITHUB_REF_NAME"]
+          expected = tag.removeprefix("v")
+          plugin = json.loads(Path("plugin.json").read_text(encoding="utf-8"))
+          server = json.loads(Path("server.json").read_text(encoding="utf-8"))
+          versions = {
+              "plugin.json version": plugin["version"],
+              "scripts/version.py VERSION": VERSION,
+              "server.json version": server["version"],
+              "server.json packages[0].version": server["packages"][0]["version"],
+          }
+          for field, actual in versions.items():
+              if actual != expected:
+                  raise SystemExit(f"{field} is {actual!r}, expected {expected!r} for tag {tag!r}")
+          PY
+
+      - name: Run tests
+        run: python3 -m unittest discover -s tests -v
+
+      - name: Check skill copies
+        run: diff -u SKILL.md skills/agy-codex/SKILL.md
+
       - name: Install cosign
         uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
 
@@ -37,13 +70,6 @@ jobs:
             "$archive"
           tar xzf "$archive" mcp-publisher
           rm -f "$archive" "$archive.sigstore.json"
-
-      - name: Set version from tag
-        run: |
-          VERSION=${GITHUB_REF#refs/tags/v}
-          jq --arg v "$VERSION" '.version = $v | .packages[0].version = $v' server.json > server.tmp
-          mv server.tmp server.json
-          cat server.json
 
       - name: Authenticate to MCP Registry
         run: ./mcp-publisher login github-oidc

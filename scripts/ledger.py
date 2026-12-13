@@ -4,13 +4,15 @@ import json
 import os
 import re
 import sys
+import time
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
 try:  # Installed as the agy_codex package
-    from .execute import env_value
+    from .config import atomic_json, env_value, show_steps_enabled
 except ImportError:  # Executed directly as scripts/ledger.py
-    from execute import env_value
+    from config import atomic_json, env_value, show_steps_enabled
 
 
 def utc_now():
@@ -42,11 +44,101 @@ def pid_alive(pid):
         return False
 
 
+def state_directory():
+    value = env_value("STATE_DIR")
+    if value.lower() in ("off", "none"):
+        return None
+    if value:
+        return Path(value).expanduser().absolute()
+    cache = os.environ.get("XDG_CACHE_HOME")
+    root = Path(cache) if cache else Path.home() / ".cache"
+    return (root / "agy-codex" / "jobs").absolute()
+
+
+def progress_summary(row, *, show_steps=False):
+    minutes, seconds = divmod(row["elapsed_seconds"], 60)
+    elapsed = f"{minutes}m{seconds}s" if minutes else f"{seconds}s"
+    if row["idle_seconds"] >= 30:
+        elapsed += f" (quiet {row['idle_seconds']}s)"
+    parts = [elapsed]
+    if show_steps:
+        seq = row["progress_seq"]
+        parts.append("1 step" if seq == 1 else f"{seq} steps")
+    count = row.get("files_changed_count")
+    if count:
+        parts.append("1 file" if count == 1 else f"{count} files")
+    detail = row.get("last_note") or row.get("active_command")
+    if not detail and row.get("last_command"):
+        detail = "last: " + row["last_command"]
+    if detail:
+        parts.append(detail)
+    return " · ".join(parts)
+
+
+def progress_detail(events, cursor):
+    if cursor is None:
+        return {"progress_events": list(events)[-20:]}
+    available = [e for e in events if e["seq"] > cursor]
+    page = available[:20]
+    result = {"progress_events": page}
+    if events and (cursor + 1 < events[0]["seq"] or len(available) > len(page)):
+        result.update(progress_truncated=True, oldest_available_seq=events[0]["seq"],
+                      has_more=len(available) > len(page), next_cursor=page[-1]["seq"])
+    return result
+
+
+def read_active(directory):
+    if directory is None:
+        return []
+    try:
+        data = json.loads((directory / "active.json").read_bytes())
+    except (OSError, ValueError, RecursionError):
+        return []
+    if not isinstance(data, dict) or not isinstance(data.get("jobs"), list):
+        return []
+    show_steps = show_steps_enabled()
+    rows = []
+    for row in data["jobs"]:
+        if (not isinstance(row, dict) or not pid_alive(row.get("server_pid"))
+                or not all(isinstance(row.get(k), str) for k in ("workdir", "job_id", "started_at"))):
+            continue
+        try:
+            delta = max(0, int(time.time() - row["updated_at"]))
+            for key in ("elapsed_seconds", "idle_seconds", "active_command_seconds"):
+                if key in row:
+                    row[key] += delta
+            row["updated_at"] += delta
+            row["progress_summary"] = progress_summary(row, show_steps=show_steps)
+            rows.append(row)
+        except (KeyError, ValueError, TypeError, OverflowError):
+            continue
+    return rows
+
+
+@contextmanager
+def active_lock(directory):
+    # Lock a stable inode across atomic replacements of active.json.
+    with (directory / ".active.lock").open("a+b") as stream:
+        if os.name == "nt":
+            import msvcrt
+            stream.seek(0)
+            msvcrt.locking(stream.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(stream, fcntl.LOCK_EX)
+        yield
+
+
 class StoredJob:
     def __init__(self, path, started, session_id, finished):
         self.job_id = path.stem
         self.workdir = Path(started["workdir"])
         self.selection = started["selection"]
+        self.selection.setdefault("workdir", str(self.workdir))
+        for key in ("ephemeral", "resumable", "write_scope", "effective_workdir"):
+            if key in started:
+                self.selection[key] = started[key]
+        self.active = {}
         self.task_preview = started.get("task_preview", "")
         self.worktree = started.get("worktree", False)
         self.session_id = session_id
@@ -62,15 +154,21 @@ class StoredJob:
                 self.seconds = max(0, int((datetime.now(timezone.utc) - since).total_seconds()))
             except (KeyError, ValueError, TypeError, AttributeError):
                 pass
-            if not pid_alive(started.get("pid")):
+            if not pid_alive(started.get("server_pid", started.get("pid"))):
                 self.result = {"status": "interrupted",
                                "error": "Previous MCP server exited before this job finished."}
+            else:
+                for row in read_active(path.parent):
+                    if row.get("job_id") == self.job_id:
+                        self.active = row
+                        self.events = row.get("progress_events", [])
+                        break
 
     def elapsed(self):
         return self.seconds
 
     def ready(self, cursor):
-        return self.result is not None
+        return self.result is not None or (cursor is not None and self.active.get("progress_seq", 0) > cursor)
 
     def snapshot(self, cursor=None, include_progress=False):
         view = {**self.selection, **(self.result or {"status": "running"}),
@@ -79,27 +177,49 @@ class StoredJob:
             view["session_id"] = self.session_id
         if view["status"] == "interrupted":
             view.update(workdir=str(self.workdir), task_preview=self.task_preview)
+        if self.result is None:
+            fields = {"elapsed_seconds": self.seconds, "idle_seconds": self.seconds,
+                      "progress_seq": 0, "last_progress_kind": None}
+            for key in (*fields, "active_command", "active_command_seconds", "last_command",
+                        "last_note", "files_changed_count"):
+                if self.active.get(key) is not None:
+                    fields[key] = self.active[key]
+            summary = progress_summary(fields, show_steps=show_steps_enabled())
+            view = {"progress_summary": summary, **view, **fields}
         if include_progress or cursor is not None:
-            view["progress_events"] = []
+            view.update(progress_detail(self.events, cursor))
+            if self.events:
+                view["last_progress"] = self.events[-1]
         return view
 
 
 class Ledger:
     def __init__(self):
         self.directory = None
-        value = env_value("STATE_DIR").strip()
-        if value.lower() in ("off", "none"):
-            return
+        self.last_write = 0
         try:
-            cache = os.environ.get("XDG_CACHE_HOME")
-            if value:
-                self.directory = Path(value).expanduser().absolute()
-            else:
-                root = Path(cache) if cache else Path.home() / ".cache"
-                self.directory = (root / "agy-codex" / "jobs").absolute()
+            self.directory = state_directory()
+            if self.directory is None:
+                return
             self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         except (OSError, RuntimeError) as exc:
             self.disable(exc)
+
+    def publish(self, jobs, force=False):
+        if self.directory is None or (not force and time.monotonic() - self.last_write < 0.25):
+            return
+        try:
+            with active_lock(self.directory):
+                rows = [row for row in read_active(self.directory) if row["server_pid"] != os.getpid()]
+                rows.extend(job.active_row() for job in jobs if job.result is None)
+                path = self.directory / "active.json"
+                if rows:
+                    atomic_json(path, {"jobs": rows})
+                else:
+                    path.unlink(missing_ok=True)
+                self.last_write = time.monotonic()
+        except OSError as exc:
+            print(f"Warning: cannot update active jobs: {exc}", file=sys.stderr)
 
     def disable(self, exc):
         self.directory = None

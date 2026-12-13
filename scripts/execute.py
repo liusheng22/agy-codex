@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import stat
@@ -17,18 +18,10 @@ from itertools import chain
 from pathlib import Path
 
 
-def env_setting(suffix, default=""):
-    """Return a setting and its source, skipping blank values."""
-    for prefix in ("AGY_CODEX_", "CODEX_EXECUTOR_"):
-        name = prefix + suffix
-        value = os.getenv(name)
-        if value is not None and value.strip():
-            return value, name
-    return default, "default"
-
-
-def env_value(suffix, default=""):
-    return env_setting(suffix, default)[0]
+if __package__:
+    from .config import EFFORTS, env_setting, env_value, git, git_root, invalid_timeout_message, resolve_settings
+else:
+    from config import EFFORTS, env_setting, env_value, git, git_root, invalid_timeout_message, resolve_settings
 
 
 def supports_review(codex, *, workdir=None, ephemeral=False):
@@ -80,70 +73,16 @@ def review_ref_supported(codex, ref, *, windows=os.name == "nt"):
     return not any(character in WINDOWS_BATCH_METACHARACTERS for character in ref)
 
 
-def config_path():
-    """Return the user configuration file. It lives outside the plugin so upgrades keep it."""
-    explicit = env_value("CONFIG").strip()
-    if explicit:
-        return Path(explicit).expanduser()
-    base = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
-    return Path(base).expanduser() / "agy-codex" / "config.json"
-
-
-def load_config():
-    path = config_path()
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        return {}
-    except (OSError, ValueError) as exc:
-        print(f"Warning: cannot read {path}: {exc}", file=sys.stderr)
-        return {}
-    if not isinstance(data, dict):
-        print(f"Warning: {path} must contain a JSON object.", file=sys.stderr)
-        return {}
-    return data
-
-
-MAX_WAIT_DEFAULT = 55
-MAX_WAIT_LIMIT = 300
-
-
-def resolve_max_wait():
-    """Resolve the wait window and where it came from: user config, env, then default."""
-    configured = load_config().get("max_wait_seconds")
-    if configured is not None:
-        value, source = str(configured), str(config_path())
-    else:
-        value = env_value("MAX_WAIT")
-        source = "AGY_CODEX_MAX_WAIT"
-        if not value.strip():
-            return MAX_WAIT_DEFAULT, "default"
-    try:
-        seconds = int(value)
-    except ValueError:
-        print(f"Warning: {source} must be an integer number of seconds. "
-              f"Using {MAX_WAIT_DEFAULT}.", file=sys.stderr)
-        return MAX_WAIT_DEFAULT, source
-    limit = max(1, min(MAX_WAIT_LIMIT, seconds))
-    if limit != seconds:
-        print(f"Warning: {source} clamped to {limit} seconds.", file=sys.stderr)
-    return limit, source
-
-
-DEFAULT_MODEL = env_value("MODEL", None)
-DEFAULT_EFFORT = env_value("EFFORT", None)
-DEFAULT_PROFILE = env_value("PROFILE", None)
-EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra")
-
-
 def parse_apply_sandbox(raw=None):
     if raw is None:
-        raw = env_value("APPLY_SANDBOX")
+        raw, source = env_setting("APPLY_SANDBOX")
+    else:
+        raw, source = raw.strip(), "AGY_CODEX_APPLY_SANDBOX"
     if not raw.strip():
         return "workspace-write"
     if raw in ("workspace-write", "danger-full-access"):
         return raw
-    print("Warning: invalid AGY_CODEX_APPLY_SANDBOX. Using workspace-write.", file=sys.stderr)
+    print(f"Warning: invalid {source}. Using workspace-write.", file=sys.stderr)
     return "workspace-write"
 
 
@@ -162,18 +101,6 @@ SKIP_DIRS = {".git", "node_modules", ".venv", "venv", "__pycache__", ".tox",
 
 def is_restricted_macos_sandbox(sandbox, platform=sys.platform):
     return platform == "darwin" and sandbox in ("read-only", "workspace-write")
-
-
-def git(workdir, *args):
-    return subprocess.check_output(["git", "--no-optional-locks", *args], cwd=workdir,
-                                   stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-
-
-def git_root(workdir):
-    try:
-        return Path(os.fsdecode(git(workdir, "rev-parse", "--show-toplevel").removesuffix(b"\n")))
-    except (FileNotFoundError, subprocess.CalledProcessError):
-        return None
 
 
 def git_head(workdir):
@@ -261,9 +188,11 @@ def event_strings(value):
             yield from event_strings(item)
 
 
-def select_worktree(candidates, files, events_path, before_head=None):
-    if len(candidates) <= 1:
-        return next(iter(candidates), None)
+def select_worktree(candidates, files, events_path, before_head=None, failed=False):
+    if not candidates:
+        return None
+    if len(candidates) == 1 and not failed:
+        return next(iter(candidates))
     absolute = {Path(os.path.realpath(name)) for name in files if Path(name).is_absolute()}
     owners = {tree for tree in candidates if any(name.is_relative_to(tree) for name in absolute)}
     if owners:
@@ -286,6 +215,8 @@ def select_worktree(candidates, files, events_path, before_head=None):
     relative = {Path(name) for name in files if not Path(name).is_absolute() and ".." not in Path(name).parts}
     if not relative:
         return None
+    if len(candidates) == 1:
+        return next(iter(candidates))
     # A deleted tracked file can still exist in every other candidate's checkout.
     edited = set()
     for tree in candidates:
@@ -303,9 +234,14 @@ def normalized_files(base, paths):
     for name in paths:
         # realpath resolves existing ancestors and preserves a missing final component.
         normalized[os.path.realpath(base / name)] = None
-        if len(normalized) == 200:
-            break
     return list(normalized)
+
+
+def limit_files(metadata):
+    files = metadata.get("files_changed", [])
+    if len(files) > 200:
+        metadata.update(files_changed=files[:200], files_changed_count=len(files),
+                        files_changed_truncated=True, files_changed_complete=False)
 
 
 class ChangeTracker:
@@ -329,19 +265,20 @@ class ChangeTracker:
         return {p: fingerprint(p, 10 * 1024 ** 2, "large")
                 for p in status_paths(self.root, self.workdir)}, {}
 
-    def finish(self, metadata, events_path):
+    def finish(self, metadata, events_path, failed=False, read_only=False):
         base = self.workdir
         files = metadata.pop("files_changed", [])
         changed = set()
         if self.complete:
             try:
                 if self.managed:
-                    tree = select_worktree(worktrees(base) - self.trees, files, events_path, self.head)
+                    tree = select_worktree(worktrees(base) - self.trees, files, events_path, self.head, failed)
                     if tree is None:
                         raise OSError("No attributable worktree")
                     base = tree
                     metadata["worktree_path"] = str(tree)
-                    changed.update(status_paths(tree, tree))
+                    if not read_only:
+                        changed.update(status_paths(tree, tree))
                 else:
                     after, stats = self.snapshot()
                     changed.update(snapshot_delta(self.before, after, self.before_stats, stats))
@@ -349,7 +286,8 @@ class ChangeTracker:
                 if self.head and not head:
                     self.complete = False
                 root = base if self.managed else self.root
-                changed.update(committed_paths(root, base, self.head, head))
+                if not read_only:
+                    changed.update(committed_paths(root, base, self.head, head))
             except (OSError, subprocess.CalledProcessError):
                 self.complete = False
         normalized = normalized_files(base, chain(files, sorted(changed)))
@@ -387,26 +325,62 @@ def event_lines(path, finished):
                 time.sleep(0.05)
 
 
+def preview(text, limit):
+    return " ".join(text.split())[:limit] if isinstance(text, str) else ""
+
+
+# Keep quoted separators and escaped spaces inside the shell word they belong to.
+SHELL_ATOM = r"""(?:[^\s;&|'"\\]|\\.|'[^']*'|"(?:[^"\\]|\\.)*")"""
+COMMAND_PREFIX = re.compile(
+    rf"(?:set[ \t]+-[a-zA-Z]+(?:[ \t]+pipefail)?|cd[ \t]+{SHELL_ATOM}+|export(?:[ \t]+{SHELL_ATOM}+)+)"
+    r"[ \t]*(?:;|&&|\n)"
+    rf"|[a-zA-Z_]\w*={SHELL_ATOM}*(?:[ \t]*(?:;|&&|\n)|[ \t]+|$)"
+    r"|rtk\s+(?:proxy|test)(?:\s+|$)"
+)
+
+
+def command_preview(command):
+    original = command
+    command = command.strip()
+    while command:
+        prefix = COMMAND_PREFIX.match(command)
+        if prefix:
+            command = command[prefix.end():].lstrip()
+            continue
+        if re.match(r"(?:\S*/)?(?:bash|zsh|sh)\s+-lc\s+", command):
+            try:
+                parts = shlex.split(command)
+            except ValueError:
+                break
+            command = " ".join(parts[2:]).strip()
+            continue
+        break
+    return preview(command or original, 80)
+
+
 def progress_for(kind, item, paths):
     if kind == "turn.started":
         return {"kind": "turn_started"}
-    if kind not in ("item.started", "item.completed"):
+    if kind not in ("item.started", "item.updated", "item.completed"):
         return None
-    stage = "started" if kind == "item.started" else "finished"
+    stage = "finished" if kind == "item.completed" else kind.split(".")[1]
     item_type = item.get("type")
     if item_type == "command_execution":
         command = item.get("command")
         progress = {"kind": "command_" + stage}
         if isinstance(command, str):
             progress["command"] = command[:200]
+            progress["command_preview"] = command_preview(command)
+        if isinstance(item.get("id"), str):
+            progress["command_id"] = item["id"]
         if stage == "finished":
             progress["exit_code"] = item.get("exit_code")
         return progress
     if paths is not None:
         return {"kind": "files_changed", "files": [p[:400] for p in paths[:10]],
                 "file_count": len(paths)}
-    if item_type == "mcp_tool_call":
-        progress = {"kind": "mcp_tool_" + stage}
+    if item_type in ("mcp_tool_call", "collab_tool_call"):
+        progress = {"kind": item_type.removesuffix("_call") + "_" + stage}
         if isinstance(item.get("server"), str):
             progress["server"] = item["server"]
         tool = item.get("tool") or item.get("name")
@@ -414,13 +388,30 @@ def progress_for(kind, item, paths):
             progress["tool"] = tool
         return progress
     if kind == "item.completed" and item_type == "agent_message":
-        return {"kind": "agent_message"}
+        return {"kind": "agent_message", "text": preview(item.get("text"), 140)}
+    if item_type in ("reasoning", "todo_list", "plan"):
+        text = item.get("summary") or item.get("text")
+        if isinstance(text, list):
+            text = " ".join(str(t.get("text", "")) if isinstance(t, dict) else t
+                            for t in text if isinstance(t, (str, dict)))
+        progress = {"kind": item_type}
+        items = item.get("items") or item.get("plan")
+        if isinstance(items, list):
+            steps = [s for s in items if isinstance(s, dict)]
+            remaining = [s for s in steps if not s.get("completed") and s.get("status") != "completed"]
+            progress.update(total=len(steps), completed=len(steps) - len(remaining))
+            if remaining:
+                text = remaining[0].get("text") or remaining[0].get("step") or text
+        if preview(text, 120):
+            progress["text"] = preview(text, 120)
+        return progress
 
 
 def read_events(lines, stream, session_id, restricted_macos=False):
     summary = ""
     failure = ""
     completed = False
+    usage = None
     files = {}
     warnings = set()
     for line in lines:
@@ -463,6 +454,8 @@ def read_events(lines, stream, session_id, restricted_macos=False):
                 warnings.add("macos_sandbox_gui_app_crash")
         elif kind == "turn.completed":
             completed = True
+            if isinstance(event.get("usage"), dict):
+                usage = event["usage"]
         elif kind in ("turn.failed", "error"):
             error = event.get("error")
             message = (error.get("message") if isinstance(error, dict) else error) or event.get("message")
@@ -471,8 +464,13 @@ def read_events(lines, stream, session_id, restricted_macos=False):
         if stream:
             progress = progress or progress_for(kind, item, paths)
             if progress is not None:
-                print(json.dumps({"progress": progress}, ensure_ascii=False), flush=True)
+                payload = {"progress": progress}
+                if paths is not None:
+                    payload["files_changed_count"] = len(files)
+                print(json.dumps(payload, ensure_ascii=False), flush=True)
     metadata = {"files_changed": list(files)} if files else {}
+    if usage is not None:
+        metadata["usage"] = usage
     if warnings:
         metadata["warnings"] = sorted(warnings)
     if session_id:
@@ -633,29 +631,14 @@ def timeout_seconds(value):
     raise argparse.ArgumentTypeError("--timeout 必须是非负整数。")
 
 
-def resolve_execution_timeout(timeout=None):
-    """Return the effective seconds, or None for an invalid environment setting."""
-    if timeout is not None:
-        return timeout, "timeout"
-    value, source = env_setting("TIMEOUT", "0")
-    try:
-        return timeout_seconds(value), source
-    except argparse.ArgumentTypeError:
-        return None, source
-
-
-def invalid_timeout_message(source):
-    return (f"{source} must be a non-negative integer number of seconds. "
-            "Set timeout explicitly to override it for this job.")
-
-
 def main():
     parser = argparse.ArgumentParser(description="将标准输入中的任务交给本机 Codex。")
     parser.add_argument("--mode", choices=SANDBOX, default="read")
     parser.add_argument("--workdir", type=Path, default=None)
-    parser.add_argument("--model", default=DEFAULT_MODEL)
-    parser.add_argument("--effort", choices=EFFORTS, default=DEFAULT_EFFORT)
-    parser.add_argument("--profile", default=DEFAULT_PROFILE)
+    parser.add_argument("--model")
+    parser.add_argument("--effort", choices=EFFORTS)
+    parser.add_argument("--profile")
+    parser.add_argument("--resolved-timeout-source", help=argparse.SUPPRESS)
     parser.add_argument("--timeout", type=timeout_seconds,
                         help="任务时限，单位秒，0 表示不限时。")
     parser.add_argument("--stream", action="store_true", help="执行期间逐行输出进展 JSON。")
@@ -674,7 +657,18 @@ def main():
     review_scope.add_argument("--review-custom", action="store_true",
                               help="使用标准输入中的任务作为自定义审查提示。")
     args = parser.parse_args()
-    args.timeout, timeout_source = resolve_execution_timeout(args.timeout)
+    workdir = args.workdir.resolve() if args.workdir is not None else Path.cwd()
+    timeout_source = args.resolved_timeout_source
+    if timeout_source is None:
+        try:
+            settings = resolve_settings(workdir, model=args.model, effort=args.effort,
+                                        profile=args.profile, timeout=args.timeout)
+        except ValueError as exc:
+            parser.error(str(exc))
+        args.model, args.effort, args.profile = (settings[key] for key in ("model", "effort", "profile"))
+        args.timeout, timeout_source = settings["timeout_seconds"], settings["timeout_source"]
+    if args.session_id and args.session_id.lstrip().startswith("-"):
+        parser.error("--session-id cannot start with '-'.")
     if args.timeout is None:
         parser.error(invalid_timeout_message(timeout_source))
     if args.worktree and args.ephemeral:
@@ -705,7 +699,12 @@ def main():
         if value is not None:
             selection[name] = value
 
-    workdir = args.workdir.resolve() if args.workdir is not None else Path.cwd()
+    if args.resolved_timeout_source is None:
+        for key in ("model", "effort", "profile"):
+            if key in selection:
+                selection[key + "_source"] = settings[key + "_source"]
+        if timeout_source != "default":
+            selection.update(timeout_seconds=args.timeout, timeout_source=timeout_source)
     if not workdir.is_dir():
         return emit("failed", **selection, error="项目目录不存在。")
     images = [(workdir / path).resolve() for path in args.image]
@@ -769,7 +768,7 @@ def main():
         command.append("resume")
     else:
         preamble = ("完成下列实施或审查任务，仅使用任务范围内的项目材料。"
-                    "用任务所用语言简要报告实际操作、验证和未解决的问题。")
+                    "用任务所用语言简要报告实际操作、验证和未解决的问题。长任务切换主要阶段时，顺手输出一行简短进展说明。")
         if is_restricted_macos_sandbox(sandbox):
             preamble += "\n" + MACOS_SANDBOX_NOTE
         request = preamble + "\n\n" + task.strip()
@@ -796,7 +795,7 @@ def main():
             command.append("-")
         label = sandbox + "，review" if args.review else sandbox
         print(f"正在调用 Codex（{label}）", file=sys.stderr, flush=True)
-        tracker = ChangeTracker(workdir, args.worktree) if args.mode == "apply" else None
+        tracker = ChangeTracker(workdir, args.worktree) if args.mode == "apply" or args.worktree else None
         try:
             status, code, parsed, cleanup_error = run_child(command, request, args, workdir, directory, stderr)
         except WindowsProcessCleanupError as exc:
@@ -805,9 +804,13 @@ def main():
             return emit("failed", **selection, error=str(exc))
         completed, summary, failure, metadata = parsed
         if tracker:
-            tracker.finish(metadata, directory / "events.jsonl")
+            tracker.finish(metadata, directory / "events.jsonl",
+                           failed=not status and (code != 0 or not completed), read_only=args.mode == "read")
         elif "files_changed" in metadata:
             metadata["files_changed"] = normalized_files(workdir, metadata["files_changed"])
+        # MCP must audit the complete set before truncating its public response.
+        if args.resolved_timeout_source is None:
+            limit_files(metadata)
         selection.update(metadata)
         if cleanup_error:
             return emit("failed", **selection, cleanup_failed=True, error=cleanup_error)
@@ -819,7 +822,8 @@ def main():
                 error += "可使用 session_id 续接任务，并设置更长的 timeout。"
             else:
                 error += "可设置更长的 timeout 后重新发起任务。"
-            return emit(status, **selection, timeout_seconds=args.timeout, timeout_source=timeout_source, error=error)
+            selection.update(timeout_seconds=args.timeout, timeout_source=timeout_source)
+            return emit(status, **selection, error=error)
         if status:
             return emit(status, **selection, error="Codex 已停止，请先检查项目中可能存在的部分修改。")
         if code == 0 and completed:

@@ -2,6 +2,49 @@
 
 先在 Antigravity (`agy`) 中安装 `agy-codex` 原生插件，或使用独立 Skill 并注册 MCP。Codex 沿用本机配置的模型、服务商和认证。 [安装与配置](../README.zh-CN.md)
 
+## 按目录设置默认值
+
+在执行器目录运行以下命令。配置保存在用户目录，项目里无需新增文件。按字段依次采用显式参数、项目规则、全局配置、环境变量和默认值。修改 JSON 后下一次调用生效。
+
+~~~sh
+python3 scripts/config.py set --max-wait 100
+python3 scripts/config.py set --workdir '~/Projects/**' --effort high
+python3 scripts/config.py show --workdir "$PWD" --json
+python3 scripts/watch.py --once
+python3 scripts/watch.py --statusline
+~~~
+
+安装 Python 包后可将 `agy-codex-statusline` 用作状态栏命令。空闲时输出为空。需要查看特定任务时运行 `agy-codex-watch JOB_ID`。
+
+## 叠加显示 Codex 进度（v2.8.0）
+
+以下配置已在 macOS 的 agy 1.5.30 交互终端验证。先安装原生插件，再把 `statusLine` 合并到 `~/.gemini/antigravity-cli/settings.json`。若已有此字段，请更新原对象，保留其他设置。
+
+~~~json
+{
+  "statusLine": {
+    "type": "command",
+    "command": "python3 \"$HOME/.gemini/config/plugins/agy-codex/scripts/watch.py\" --statusline",
+    "enabled": true,
+    "stack_with_default": true
+  }
+}
+~~~
+
+新开 agy 会话。启动 Codex 任务后，内置状态栏下方会显示类似 `⠋ Codex (模型名/high) · 42s · 1 file · 正在运行测试` 的进度。旋转符号随刷新切换，并行时显示 `Codex ×N`。有阶段说明时只显示说明，没有说明时回退到当前或最近命令。静默满 30 秒后显示 `quiet` 时长。
+
+全局 `show_steps` 默认为 `false`，仅接受 JSON 布尔值。需要查看事件步数时运行 `python3 scripts/config.py set --show-steps`，下次刷新即生效。用 `python3 scripts/config.py set --no-show-steps` 关闭，或用 `python3 scripts/config.py unset show-steps` 恢复默认。
+
+默认每个窗口只统计并展示当前工作区的任务。命令从标准输入的 JSON 中读取 `cwd` 或 `workspace.current_dir`、`workspace.project_dir`，按当前目录、同一 Git 工作树、当前目录下的子项目依次匹配。没有匹配任务时不输出。例如 A 项目有两个任务、B 项目有一个任务，两个窗口分别显示 `Codex ×2` 和 `Codex`。
+
+需要跨项目总览时，将命令末尾改为 `--statusline --all`。此时按全局计数，优先展示本地任务。没有匹配任务时，展示最早启动的任务并标注 `[项目名]`。如果没有传入工作目录，例如在 tmux 中直接调用，两种模式均按全局计数，显示最早的任务且不加目录标签。显示预算为 `max(40, terminal_width - 2)` 列，未提供有效宽度时使用 140 列。中文宽字符占两列，超长时显示省略号。
+
+直接运行下面的命令即可模拟 agy 输入，空闲时应无输出。若任务运行中仍没有进度，请检查两端的 `AGY_CODEX_STATE_DIR` 是否一致且已启用持久化。如果单独为 MCP 服务指定了 `AGY_CODEX_CONFIG`，请让 `statusLine` 使用相同路径，以同步 `show_steps` 等展示设置。`agy -p` 不运行状态栏命令。
+
+~~~sh
+printf '{"cwd":"%s","terminal_width":180}\n' "$PWD" | python3 "$HOME/.gemini/config/plugins/agy-codex/scripts/watch.py" --statusline
+~~~
+
 ## 单个项目
 
 把规则示例合并进该项目由 agy 加载的指令文件。然后在项目目录运行 `agy`，直接描述需要实施的任务。 [项目规则示例](agy-project-rule.md)
@@ -89,7 +132,9 @@ env AGY_CODEX_HANDOFF=1 agy --agent codex-orchestrator --resume CONVERSATION_ID
 
 在支持轻量模型的 agy 会话中，可由轻量子 Agent 派发任务、静默轮询、运行约定测试并收集差异摘要。规划、关键差异和行为审查、最终验收都由主会话负责。独立里程碑之间可执行 `/compact`。通过原 MCP 连接调用 `list_codex_jobs` 可找回任务编号。
 
-v2.2.0 的原目录并发写任务可用 `allow_concurrent: true` 并分别声明 `write_scope`，如 `["src/parser"]` 和 `["docs"]`。Git 项目优先用独立工作树，并到返回的 `worktree_path` 验收。检查 `files_changed`（含 Git 或目录快照捕获的 shell 写入）及 `scope_violations`。`files_changed_complete: false` 表示快照不完整，`files_changed_shared_workdir: true` 表示可能包含其他任务的改动。
+阶段变化时用一行转述 `progress_summary`。空闲时间增长时对比事件序号、命令耗时和最近说明。批量等待结束后检查 `all_succeeded` 及各类失败编号。
+
+原目录或共享 `add_dirs` 的并发写任务可用 `allow_concurrent: true` 并分别声明 `write_scope`，如 `["src/parser"]` 和 `["docs"]`。Git 项目优先用独立工作树，并到返回的 `worktree_path` 验收。检查 `files_changed`（含 Git 或目录快照捕获的 shell 写入）及 `scope_violations`。`files_changed_complete: false` 表示快照不完整，`files_changed_shared_workdir: true` 表示可能包含其他任务的改动。
 
 重启 MCP 或使用上面的 `--resume` 命令后，`list_codex_jobs` 和 `get_codex_result` 可从同一 `AGY_CODEX_STATE_DIR` 的 `<job_id>.jsonl` 找回结果和 `session_id`。遇到 `interrupted` 时先核对工作区，再用该会话编号续接。设置 `AGY_CODEX_STATE_DIR=off` 时仅保留进程内记录。
 

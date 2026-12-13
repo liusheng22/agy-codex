@@ -103,8 +103,8 @@ class DoctorTests(unittest.TestCase):
             launcher.chmod(0o755)
         return launcher
 
-    def run_doctor(self, expected_status):
-        result = subprocess.run([sys.executable, str(ROOT / "scripts/doctor.py"), "--json"],
+    def run_doctor(self, expected_status, *flags):
+        result = subprocess.run([sys.executable, str(ROOT / "scripts/doctor.py"), "--json", *flags],
                                 env=self.env, capture_output=True, text=True, timeout=10)
         self.assertNotIn(self.private_value, result.stdout + result.stderr)
         self.assertEqual(result.returncode, expected_status, result.stdout + result.stderr)
@@ -139,6 +139,27 @@ else:
         for field in ("auth.json", "config.toml", "OPENAI_API_KEY"):
             self.assertIs(checks["credentials"][field], True)
         self.assertTrue(all(checks["agy"]["registration"].values()))
+
+    def test_workspace_diagnostic_and_plugin_registration(self):
+        self.env["AGY_CODEX_BIN"] = str(self.executable("cli", 'print("1.0.0 --json --sandbox")'))
+        self.executable("agy", """if sys.argv[1:] == ["--version"]:
+    print("1.0.0")
+elif sys.argv[1:3] == ["plugin", "list"]:
+    print('[{"name":"agy-codex"}]')
+""")
+        self.env["AGY_CODEX_APPLY_SANDBOX"] = "danger-full-access"
+        self.env["TMPDIR"] = str(self.root)
+        self.env["AGY_CODEX_STATE_DIR"] = str(self.root / "cli.py/jobs")
+        path = self.root / "global.json"
+        self.env["AGY_CODEX_CONFIG"] = str(path)
+        path.write_text(json.dumps({"projects": {str(self.root): {"effort": "high"}}}))
+        report = self.run_doctor(0, "--workdir", str(self.root))
+        checks = report["checks"]
+        self.assertEqual(checks["config"]["effort_source"], "project:" + str(self.root))
+        self.assertTrue(checks["directories"]["temp"]["writable"])
+        self.assertFalse(checks["directories"]["ledger"]["writable"])
+        self.assertIn("danger-full-access", str(report["advice"]))
+        self.assertIn("optional", str(report["advice"]))
 
     def test_doctor_binary_fallback_and_precedence(self):
         legacy = self.executable("legacy-codex", 'print("1.0.0 --json --sandbox")')
@@ -197,6 +218,9 @@ else:
         self.assertIn('name = "agy-codex"', pyproject)
         self.assertIn('agy-codex-mcp = "agy_codex.server:main"', pyproject)
         self.assertIn('agy-codex-doctor = "agy_codex.doctor:main"', pyproject)
+        self.assertIn('agy-codex-config = "agy_codex.config:main"', pyproject)
+        self.assertIn('agy-codex-watch = "agy_codex.watch:main"', pyproject)
+        self.assertIn('agy-codex-statusline = "agy_codex.watch:statusline"', pyproject)
 
     def test_missing_codex_exits_one_with_json(self):
         report = self.run_doctor(1)

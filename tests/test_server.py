@@ -13,6 +13,7 @@ import unittest
 import uuid
 from datetime import datetime
 from pathlib import Path
+from unittest import mock
 
 if __package__:
     from .git_fixture import make_repo
@@ -22,6 +23,32 @@ else:
 
 THIS_FILE = Path(__file__).resolve()
 SERVER = THIS_FILE.parents[1] / "scripts" / "server.py"
+
+with mock.patch.object(sys, "path", [str(THIS_FILE.parents[1]), *sys.path]):
+    from scripts.ledger import progress_summary
+
+
+class SummaryTests(unittest.TestCase):
+    def test_note_suppresses_commands_and_steps_are_optional(self):
+        row = dict(elapsed_seconds=12, idle_seconds=0, progress_seq=8, files_changed_count=1,
+                   last_command="python3 -B -c ... (exit 0)", last_note="checking docs")
+        self.assertEqual(progress_summary(row), "12s · 1 file · checking docs")
+        self.assertEqual(progress_summary(dict(row, active_command="ls")), "12s · 1 file · checking docs")
+        self.assertEqual(progress_summary(row, show_steps=True), "12s · 8 steps · 1 file · checking docs")
+        row.update(files_changed_count=2, progress_seq=1, last_note=None)
+        self.assertEqual(progress_summary(row, show_steps=True), "12s · 1 step · 2 files · last: python3 -B -c ... (exit 0)")
+
+    def test_compact_summary_and_idle_threshold(self):
+        row = dict(elapsed_seconds=105, progress_seq=22, files_changed_count=3,
+                   active_command="go test ./internal/agent/...", last_command="ls (exit 0)")
+        for idle in (0, 15, 29, 30, 42):
+            with self.subTest(idle=idle):
+                suffix = f" (quiet {idle}s)" if idle >= 30 else ""
+                self.assertEqual(progress_summary(dict(row, idle_seconds=idle)),
+                                 f"1m45s{suffix} · 3 files · go test ./internal/agent/...")
+        del row["active_command"]
+        self.assertEqual(progress_summary(dict(row, idle_seconds=3, last_note="checking tests")),
+                         "1m45s · 3 files · checking tests")
 
 
 def mock_codex(argv):
@@ -55,6 +82,16 @@ def mock_codex(argv):
             return
         emit("thread.started", thread_id=session)
         emit("turn.started")
+        if task == "monitor":
+            emit("item.completed", item={"type": "agent_message", "text": "checking tests"})
+            emit("item.completed", item={"type": "command_execution", "command": "ls", "exit_code": 0})
+            emit("item.started", item={"type": "command_execution", "command": "sh -lc 'rtk test pytest -q'"})
+        if task in ("command-gap", "note-after-command"):
+            command = {"type": "command_execution", "command": "sh -lc 'rtk test pytest -q'"}
+            emit("item.started", item=command)
+            emit("item.completed", item={**command, "exit_code": 1})
+            if task == "note-after-command":
+                emit("item.completed", item={"type": "agent_message", "text": "checking failure"})
         deadline = time.monotonic() + 30
         burst = state / (task + ".burst")
         while not (state / (task + ".finish")).exists() and not (state / "finish-all").exists():
@@ -62,7 +99,7 @@ def mock_codex(argv):
                 raise RuntimeError("Mock Codex timed out")
             if burst.exists():
                 burst.unlink()
-                for index in range(30):
+                for index in range(230 if task == 'overflow' else 30):
                     emit("item.completed", item={
                         "type": "file_change", "status": "completed",
                         "changes": [{"path": "file-{}.txt".format(index)}],
@@ -240,7 +277,19 @@ class ServerTest(unittest.TestCase):
                     "type": "integer", "minimum": 0, "maximum": 55, "default": 55,
                 })
                 self.assertIs(props["include_progress"]["default"], False)
+                self.assertIn("progress_summary", tool["description"])
+                self.assertIn("include_progress", tool["description"])
+                details = props["include_progress"]["description"]
+                for hint in ("Omit during normal polling", "progress_summary", "suspected stall"):
+                    self.assertIn(hint, details)
+            if tool["name"] == "get_codex_result":
+                self.assertIn("only job_id", tool["description"])
+                self.assertIn("after_progress", tool["description"])
+                cursor = props["after_progress"]["description"]
+                for hint in ("Omit during normal polling", "any new event", "before completion", "incremental"):
+                    self.assertIn(hint, cursor)
             if tool["name"] == "wait_codex_jobs":
+                self.assertIn("only job_ids", tool["description"])
                 self.assertEqual(tool["inputSchema"]["required"], ["job_ids"])
                 self.assertEqual(props["job_ids"]["minItems"], 1)
                 self.assertIs(props["wait_all"]["default"], False)
@@ -285,6 +334,9 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(final["status"], "timeout", final)
         self.assertEqual((final["timeout_seconds"], final["timeout_source"]), (3, "AGY_CODEX_TIMEOUT"))
         self.assertTrue(final["session_id"])
+        group = self.tool("wait_codex_jobs", job_ids=[job])
+        self.assertEqual(group["timeout_job_ids"], [job])
+        self.assertFalse(group["all_succeeded"])
         self.assertIn("session_id", final["error"])
 
         self.restart_server()
@@ -435,7 +487,7 @@ class ServerTest(unittest.TestCase):
             ("start_codex", valid_start, {
                 "workdir": ["relative", 3], "task": [" ", None], "mode": ["invalid"],
                 "effort": ["unknown"], "timeout": [True, -1], "model": [4],
-                "profile": [""], "session_id": [4, ""], "worktree": [1], "allow_concurrent": [0],
+                "profile": [""], "session_id": [4, "", "--last"], "worktree": [1], "allow_concurrent": [0],
                 "images": ["image.png", [False]], "add_dirs": [42, [None]], "ephemeral": ["true"],
                 "sandbox": ["danger-full-access"],
             }),
@@ -514,8 +566,13 @@ class ServerTest(unittest.TestCase):
         launch = self.tool("start_codex", workdir=str(self.repo), task="quiet",
                            session_id=session, **selection)
         job = launch["job_id"]
+        selection.update(model_source="explicit", effort_source="explicit", profile_source="explicit",
+                         workdir=str(self.repo), effective_workdir=str(self.repo), write_scope=[],
+                         ephemeral=False, resumable=True)
         self.assertEqual(launch, {"job_id": job, "status": "running", **selection,
                                   "timeout_seconds": 0, "timeout_source": "default",
+                                  "progress_seq": 0, "last_progress_kind": None, "idle_seconds": 0,
+                                  "progress_summary": "0s",
                                   "session_id": session, "elapsed_seconds": launch["elapsed_seconds"]})
         pending = self.send("tools/call", {"name": "get_codex_result", "arguments": {"job_id": job}})
         (self.root / "quiet.burst").touch()
@@ -530,12 +587,15 @@ class ServerTest(unittest.TestCase):
                 break
 
         lean = self.snapshot(job)
-        self.assertEqual(lean, {"job_id": job, "status": "running", "session_id": session,
+        self.assertEqual(next(iter(lean)), "progress_summary")
+        self.assertIn("30 files", lean["progress_summary"])
+        self.assertEqual(lean, {"progress_summary": lean["progress_summary"], "idle_seconds": lean["idle_seconds"],
+                                "job_id": job, "status": "running", "session_id": session,
                                 "elapsed_seconds": lean["elapsed_seconds"], "progress_seq": cursor,
                                 "last_progress_kind": "files_changed", "files_changed_count": len(files)})
         detail = self.snapshot(job, include_progress=True)
         self.assertEqual(detail["files_changed"], files)
-        self.assertEqual(detail["progress_events"], self.snapshot(job, after_progress=0)["progress_events"])
+        self.assertEqual(detail["progress_events"], self.snapshot(job, after_progress=cursor - 20)["progress_events"])
         self.assertEqual(len(detail["progress_events"]), 20)
         self.assertEqual(detail["last_progress"], detail["progress_events"][-1])
         self.assertEqual({key: detail[key] for key in selection}, selection)
@@ -589,7 +649,7 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(group["running_job_ids"], [slow])
         self.assertEqual((running["job_id"], finished["job_id"]), (slow, fast))
         self.assertEqual(set(running), {"job_id", "status", "session_id", "elapsed_seconds",
-                                        "progress_seq", "last_progress_kind"})
+                                        "progress_seq", "last_progress_kind", "progress_summary", "idle_seconds"})
         self.assertEqual(running["status"], "running")
         self.assertEqual(finished, self.snapshot(fast))
 
@@ -614,6 +674,10 @@ class ServerTest(unittest.TestCase):
         group = self.tool_data(reply)
         self.assertEqual((group["status"], group["all_done"]), ("completed", True))
         self.assertEqual(group["finished_job_ids"], ids)
+        self.assertFalse(group["all_succeeded"])
+        self.assertEqual(group["failed_job_ids"], [failed])
+        self.assertEqual(group["cancelled_job_ids"], [cancelled])
+        self.assertTrue(self.tool("wait_codex_jobs", job_ids=[success])["all_succeeded"])
         self.assertEqual(group["running_job_ids"], [])
         self.assertEqual([j["status"] for j in group["jobs"]], ["cancelled", "completed", "failed"])
 
@@ -658,8 +722,14 @@ class ServerTest(unittest.TestCase):
         history = self.snapshot(job, after_progress=0)
         events = history["progress_events"]
         self.assertEqual(len(events), 20)
+        self.assertEqual(history["last_progress"]["seq"], previous)
+        self.assertTrue(history["progress_truncated"])
+        self.assertTrue(history["has_more"])
+        self.assertEqual(history["oldest_available_seq"], 1)
+        self.assertEqual(history["next_cursor"], 20)
+        self.assertEqual([e["seq"] for e in events], list(range(1, 21)))
+        events += self.snapshot(job, after_progress=history["next_cursor"])["progress_events"]
         self.assertEqual(events[-1], history["last_progress"])
-        self.assertEqual([e["seq"] for e in events], list(range(previous - 19, previous + 1)))
         for event in events:
             self.assertIsNotNone(datetime.fromisoformat(event["at"].replace("Z", "+00:00")).tzinfo)
         self.assertEqual(self.snapshot(job, after_progress=previous - 3)["progress_events"], events[-3:])
@@ -852,6 +922,241 @@ class ServerTest(unittest.TestCase):
         other = self.start("separate-tree", workdir=str(tree), mode="apply")
         self.assertNotIn("files_changed_shared_workdir", self.finish(other, "separate-tree"))
         self.assertNotIn("files_changed_shared_workdir", self.finish(peer, "primary-tree"))
+
+    def test_shared_add_dirs_guard_even_for_isolated_jobs(self):
+        common = self.root / "shared"
+        common.mkdir()
+        other = self.root / "other"
+        other.mkdir()
+        args = {"mode": "apply", "add_dirs": [str(common)]}
+        peer = self.start("left", write_scope=[str(common / "left")], **args)
+        for isolated in (False, True):
+            failed = self.tool("start_codex", expect_error=True, workdir=str(other), task="blocked",
+                               worktree=isolated, write_scope=[str(common / "left/file")],
+                               allow_concurrent=True, **args)
+            self.assertEqual((failed["blocking_job_id"], failed["reason"]), (peer, "write_scope_overlap"))
+        second = self.start("right", workdir=str(other), write_scope=[str(common / "right")],
+                            allow_concurrent=True, **args)
+        self.assertTrue(self.finish(second, "right")["files_changed_shared_workdir"])
+        self.finish(peer, "left")
+
+    def test_unscoped_shared_directory_cannot_bypass_guard(self):
+        shared = self.root / "common"
+        shared.mkdir()
+        peer = self.start("shared", mode="apply", add_dirs=[str(shared)])
+        failed = self.tool("start_codex", expect_error=True, workdir=str(shared), task="bad",
+                           mode="apply", allow_concurrent=True)
+        self.assertEqual((failed["reason"], failed["blocking_job_id"]), ("blocking_job_unscoped", peer))
+        self.finish(peer, "shared")
+
+    def test_scope_audit_before_file_limit(self):
+        edits = [f"allowed/{n:03}" for n in range(201)] + ["zz-outside"]
+        (self.root / "many.writes").write_text(json.dumps(edits))
+        job = self.start("many", mode="apply", write_scope=["allowed"])
+        final = self.finish(job, "many")
+        self.assertEqual(len(final["files_changed"]), 200)
+        self.assertEqual(final["files_changed_count"], len(edits))
+        self.assertTrue(final["files_changed_truncated"])
+        self.assertFalse(final["files_changed_complete"])
+        self.assertEqual(final["scope_violations"], [str(self.repo / "zz-outside")])
+        self.restart_server()
+        self.assertEqual(self.snapshot(job), final)
+
+    def test_hot_reload_job_sources_and_wait_defaults(self):
+        config = self.root / "config/agy-codex/config.json"
+        config.parent.mkdir(parents=True)
+        self.assertEqual(self.request("initialize")["result"]["max_wait_seconds"], 55)
+        config.write_text(json.dumps({"max_wait_seconds": 1, "effort": "low", "profile": "work",
+                                      "projects": {str(self.repo): {"model": "fixture", "timeout": 12}}}))
+        self.assertEqual(self.request("initialize")["result"]["max_wait_seconds"], 1)
+        for tool in self.request("tools/list")["result"]["tools"]:
+            wait = tool["inputSchema"]["properties"].get("wait_seconds")
+            if wait:
+                self.assertEqual((wait["maximum"], wait["default"]), (1, 1))
+        launch = self.tool("start_codex", task="hot", workdir=str(self.repo), effort="high")
+        job = launch["job_id"]
+        self.assertEqual(launch["model_source"], "project:" + str(self.repo))
+        self.assertEqual(launch["timeout_source"], launch["model_source"])
+        self.assertEqual(launch["profile_source"], str(config))
+        self.assertEqual(launch["effort_source"], "explicit")
+        self.assertIn("fixture", self.mock_invocation("hot")["argv"])
+        self.tool("get_codex_result", job_id=job, wait_seconds=2, expect_error=True)
+        for name, args in (("get_codex_result", {"job_id": job}), ("wait_codex_jobs", {"job_ids": [job]})):
+            started = time.monotonic()
+            self.assertEqual(self.tool(name, **args)["status"], "running")
+            self.assertGreaterEqual(time.monotonic() - started, 1)
+        config.write_text('{"timeout": 0}')
+        final = self.finish(job, "hot")
+        self.assertEqual(final["timeout_seconds"], 12)
+        self.assertEqual(final["model_source"], launch["model_source"])
+        next_job = self.start("new-config")
+        self.assertNotIn("--model", self.mock_invocation("new-config")["argv"])
+        self.assertEqual(self.finish(next_job, "new-config")["timeout_source"], str(config))
+
+    def test_last_command_between_commands(self):
+        job = self.start("command-gap")
+        deadline = time.monotonic() + 5
+        while True:
+            self.assertLess(time.monotonic(), deadline)
+            row = self.snapshot(job)
+            if row["last_progress_kind"] == "command_finished":
+                break
+            time.sleep(0.05)
+        self.assertNotIn("active_command", row)
+        self.assertEqual(row["last_command"], "pytest -q (exit 1)")
+        self.assertIn("· last: pytest -q (exit 1)", row["progress_summary"])
+        while True:
+            self.assertLess(time.monotonic(), deadline)
+            output = subprocess.check_output([sys.executable, str(SERVER.with_name("watch.py")), "--statusline"],
+                                             env=self.env, text=True, timeout=3)
+            if "last: pytest -q (exit 1)" in output:
+                break
+            time.sleep(0.05)
+        self.finish(job, "command-gap")
+
+    def test_new_note_precedes_command_in_live_and_stored_views(self):
+        job = self.start("note-after-command")
+        deadline = time.monotonic() + 5
+        while True:
+            self.assertLess(time.monotonic(), deadline)
+            active, = json.loads((self.root / "state/active.json").read_bytes())["jobs"]
+            if active.get("last_note") == "checking failure":
+                break
+            time.sleep(0.05)
+        self.assertNotIn("last_note_seq", active)
+        self.assertNotIn("last_command_seq", active)
+        self.assertNotIn("steps", self.snapshot(job)["progress_summary"])
+        config = self.root / "config/agy-codex/config.json"
+        config.parent.mkdir(parents=True, exist_ok=True)
+        config.write_text('{"show_steps": true}')
+        external = self.server_command_with_job_ids([], f'print(json.dumps(server.get_codex_result("{job}", 0)))')
+        stored = json.loads(subprocess.check_output(external, env=self.env, timeout=5))
+        for view in (self.snapshot(job), stored):
+            self.assertEqual(view["last_command"], "pytest -q (exit 1)")
+            self.assertTrue(view["progress_summary"].endswith(f"· {view['progress_seq']} steps · checking failure"))
+            self.assertNotIn("pytest", view["progress_summary"])
+            self.assertNotIn("last_command_seq", view)
+            self.assertNotIn("last_note_seq", view)
+        config.write_text('{"show_steps": false}')
+        self.assertNotIn("steps", self.snapshot(job)["progress_summary"])
+        self.finish(job, "note-after-command")
+
+    def test_notifications_and_live_views(self):
+        def watch(*args):
+            return subprocess.check_output([sys.executable, str(SERVER.with_name("watch.py")), *args],
+                                           env=self.env, text=True, timeout=3)
+
+        job = self.start("monitor", model="fixture", effort="low")
+        deadline = time.monotonic() + 5
+        while True:
+            self.assertLess(time.monotonic(), deadline)
+            row = json.loads(watch("--json", "--once", job, "--workdir", str(self.repo)))["jobs"][0]
+            if row.get("active_command"):
+                break
+            time.sleep(0.05)
+        self.assertEqual(row["server_pid"], self.server.pid)
+        self.assertEqual(row["last_note"], "checking tests")
+        self.assertEqual(row["active_command"], "pytest -q")
+        self.assertEqual(row["last_command"], "ls (exit 0)")
+        self.assertNotIn("last:", row["progress_summary"])
+        self.assertIn("active_command_seconds", row)
+        line = watch("--statusline")
+        self.assertIn("Codex (fixture/low) ·", line)
+        self.assertIn("· checking tests", line)
+        self.assertNotIn("pytest", line)
+        self.assertIn("checking tests", watch("--once"))
+        self.assertEqual(json.loads(watch("--once", "--json", "missing"))["jobs"], [])
+        for name, args, token in (("get_codex_result", {"job_id": job}, 0),
+                                  ("wait_codex_jobs", {"job_ids": [job]}, "batch")):
+            request = self.send("tools/call", {"name": name, "arguments": {**args, "wait_seconds": 1},
+                                               "_meta": {"progressToken": token}})
+            reply = self.receive()
+            self.assertEqual(reply["method"], "notifications/progress")
+            self.assertEqual(reply["params"]["progressToken"], token)
+            self.assertIn("checking tests", reply["params"]["message"])
+            self.assertNotIn("pytest", reply["params"]["message"])
+            self.assertEqual(self.receive()["id"], request)
+        self.finish(job, "monitor")
+        self.assertEqual(watch("--statusline"), "")
+        self.assertFalse((self.root / "state/active.json").exists())
+
+    def test_heartbeat_and_event_sequence(self):
+        command = self.server_command_with_job_ids([], """
+target = SimpleNamespace(events=[], result=None, job_id="job",
+                         snapshot=lambda: {"progress_summary": "running"})
+progress = server.Progress([target], "poll")
+start = progress.last
+assert progress.update(start + 14) is None
+assert progress.update(start + 15)["progress"] == 1
+target.events.append({"seq": 5})
+assert progress.update(start + 16)["progress"] == 2
+assert progress.update(start + 30) is None
+assert progress.update(start + 31)["progress"] == 3
+""")
+        subprocess.run(command, env=self.env, check=True, timeout=5)
+
+    def test_multiple_servers_publish_and_remove_only_their_own_jobs(self):
+        active = self.root / "state/active.json"
+        first = self.start("owner")
+        with subprocess.Popen([sys.executable, str(SERVER)], cwd=self.repo, env=self.env,
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as other:
+            request = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                       "params": {"name": "start_codex", "arguments": {
+                           "workdir": str(self.repo), "task": "foreign"}}}
+            other.stdin.write(json.dumps(request) + "\n")
+            other.stdin.flush()
+            second = self.tool_data(json.loads(other.stdout.readline()))["job_id"]
+            self.mock_invocation("foreign")
+            rows = json.loads(active.read_bytes())["jobs"]
+            self.assertCountEqual([row["server_pid"] for row in rows], [self.server.pid, other.pid])
+            self.assertEqual(next(iter(self.snapshot(second))), "progress_summary")
+            other.communicate(timeout=6)
+        self.assertEqual([row["job_id"] for row in json.loads(active.read_bytes())["jobs"]], [first])
+        self.finish(first, "owner")
+        self.assertFalse(active.exists())
+        stale, = [row for row in rows if row["server_pid"] == other.pid]
+        active.write_text(json.dumps({"jobs": [stale]}))
+        view = subprocess.check_output([sys.executable, str(SERVER.with_name("watch.py")), "--statusline"],
+                                       env=self.env)
+        self.assertEqual(view, b"")
+
+    def test_ring_overflow_exposes_gap(self):
+        job = self.start("overflow")
+        (self.root / "overflow.burst").touch()
+        deadline = time.monotonic() + 5
+        while self.snapshot(job)["progress_seq"] < 232:
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.05)
+        deadline = time.monotonic() + 3
+        while True:
+            row, = json.loads((self.root / "state/active.json").read_bytes())["jobs"]
+            if row["progress_seq"] >= 232:
+                self.assertEqual(len(row["progress_events"]), 8)
+                break
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.05)
+        page = self.snapshot(job, after_progress=0)
+        self.assertTrue(page["progress_truncated"])
+        self.assertEqual((page["oldest_available_seq"], page["next_cursor"]), (33, 52))
+        self.assertEqual(page["progress_events"][0]["seq"], 33)
+        self.assertTrue(page["has_more"])
+        self.finish(job, "overflow")
+
+    def test_subdir_listing_and_recovery(self):
+        make_repo(self.repo)
+        sub = self.repo / "nested"
+        sub.mkdir()
+        job = self.start("nested", workdir=str(sub), ephemeral=True, model="fixture", effort="high")
+        row, = self.tool("list_codex_jobs", workdir=str(self.repo))["jobs"]
+        self.assertEqual((row["model"], row["effort"]), ("fixture", "high"))
+        self.assertRegex(row["progress_summary"], r"^\d+s$")
+        self.assertEqual(row["effective_workdir"], str(sub))
+        final = self.finish(job, "nested")
+        self.assertFalse(final["resumable"])
+        self.assertTrue(final["ephemeral"])
+        self.restart_server()
+        self.assertEqual(self.snapshot(job), final)
+        self.assertEqual(self.tool("list_codex_jobs", workdir=str(self.repo))["jobs"][0]["job_id"], job)
 
     def test_scope_audit_for_shell_writes(self):
         for task, edits in (("inside", ["src/a/file"]), ("outside", ["src/a/file", "src/ab/file"])):
