@@ -237,7 +237,10 @@ def main(argv=None):
         while True:
             jobs = active_jobs(directory, args)
             if args.json:
-                print(json.dumps({"jobs": jobs}, ensure_ascii=False), flush=True)
+                # Statusline output uses raw UTF-8 bytes; keep JSON consistent so a
+                # Windows console cannot re-encode non-ASCII stage notes.
+                os.write(sys.stdout.fileno(),
+                         (json.dumps({"jobs": jobs}, ensure_ascii=False) + "\n").encode("utf-8"))
             else:
                 if not args.once and sys.stdout.isatty():
                     print("\033[H\033[2J", end="")

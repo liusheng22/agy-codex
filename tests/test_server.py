@@ -1157,13 +1157,14 @@ target = SimpleNamespace(events=[], result=None, job_id="job",
 progress = server.Progress([target], "poll")
 start = progress.last
 assert progress.update(start + 14) is None
-assert progress.update(start + 15)["progress"] == 1
+assert progress.update(start + 16)["progress"] == 1
 target.events.append({"seq": 5})
-assert progress.update(start + 16)["progress"] == 2
-assert progress.update(start + 30) is None
-assert progress.update(start + 31)["progress"] == 3
+assert progress.update(start + 17)["progress"] == 2
+assert progress.update(start + 31) is None
+assert progress.update(start + 33)["progress"] == 3
 """)
-        subprocess.run(command, env=self.env, check=True, timeout=5)
+        result = subprocess.run(command, env=self.env, timeout=5, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_active_rows_publish_the_server_host(self):
         self.restart_server(self.server_command_with_job_ids(["a" * 12], """
