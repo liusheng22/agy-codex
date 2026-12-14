@@ -1,5 +1,12 @@
 # Changelog
 
+## v2.9.0
+
+- Fixed status lines showing another agy window's jobs. On macOS and Linux, the status line matches the agy process that launched the MCP server, including older jobs with only a server PID. Directory fallback respects Git checkout boundaries. Missing, invalid or timed-out pipe input now leaves the line empty. Use `--all` for a labeled global view or `--workdir PATH` for one directory.
+- Normal running polls now return only the job ID, status, elapsed and idle seconds, event sequence and any nonzero changed-file count. This applies to single jobs, batches and jobs owned by another server. Launch replies omit the initial time-only summary.
+- Enable global `report_progress` with `agy-codex-config set --report-progress` for one summary per running job and a short chat update on new stages. It defaults to `false` and reloads on each poll. The status line, watch, job list, MCP progress notifications and diagnostics retain their progress information.
+- Raised the global `max_wait_seconds` ceiling to 1800 seconds. The default remains 55 seconds for clients with a 60-second timeout. See the [agy setup guide](examples/agy-cli-setup.md) for client timeout considerations.
+
 ## v2.8.0
 
 - The status line now shows and counts only current workspace jobs by default. Use `--all` for a global count and a labeled fallback to another project. Without a workspace, all jobs count. POSIX readers wait up to 50 ms for delayed or split stdin JSON. Share `AGY_CODEX_STATE_DIR` and any custom `AGY_CODEX_CONFIG` with the MCP server to keep jobs and `show_steps` in sync.
