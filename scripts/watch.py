@@ -8,12 +8,13 @@ import time
 from pathlib import Path
 
 if __package__:
-    from .ledger import read_active, state_directory
+    from .ledger import agy_host_pid, read_active, state_directory
 else:
-    from ledger import read_active, state_directory
+    from ledger import agy_host_pid, read_active, state_directory
 
 
 FRAMES = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
+INPUT_TIMEOUT = 0.25
 
 
 def statusline():
@@ -24,43 +25,55 @@ def printable(text):
     return "".join(char for char in text if char.isprintable())
 
 
+def read_payload(fd):
+    """Read a single JSON object without requiring a newline or EOF."""
+    raw = bytearray()
+    deadline = time.monotonic() + INPUT_TIMEOUT
+    if os.name == "posix":
+        import select
+
+    while len(raw) < 65536:
+        if os.name == "posix":
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not select.select([fd], [], [], remaining)[0]:
+                return None
+        chunk = os.read(fd, 65536 - len(raw))
+        if not chunk:
+            return None
+        raw.extend(chunk)
+        try:
+            return json.loads(raw)
+        except ValueError:
+            continue
+
+
+def pipe_payload(fd):
+    if os.name == "posix":
+        return read_payload(fd)
+    # Windows select() only supports sockets. Bound the lifetime of this CLI
+    # even if the host leaves an empty pipe open.
+    import threading
+
+    result = []
+
+    def read():
+        try:
+            result.append(read_payload(fd))
+        except (OSError, RuntimeError):
+            pass
+
+    reader = threading.Thread(target=read, daemon=True)
+    reader.start()
+    reader.join(INPUT_TIMEOUT)
+    return result[0] if result else None
+
+
 def input_context():
-    """Give the host up to 50 ms to write its JSON without waiting for EOF."""
     width = 140
     if sys.stdin is None or sys.stdin.isatty():
         return None, width
     try:
-        fd = sys.stdin.fileno()
-        if os.name == "posix":
-            import select
-
-            deadline = time.monotonic() + 0.05
-            if not select.select([fd], [], [], 0.05)[0]:
-                return None, width
-        blocking = os.get_blocking(fd)
-        os.set_blocking(fd, False)
-        try:
-            raw = bytearray()
-            while len(raw) < 65536:
-                try:
-                    chunk = os.read(fd, 65536 - len(raw))
-                except BlockingIOError:
-                    # A split write can leave a partial object in the pipe.
-                    if os.name != "posix" or not raw:
-                        break
-                    try:
-                        json.loads(raw)
-                    except ValueError:
-                        remaining = deadline - time.monotonic()
-                        if remaining > 0 and select.select([fd], [], [], remaining)[0]:
-                            continue
-                    break
-                if not chunk:
-                    break
-                raw.extend(chunk)
-        finally:
-            os.set_blocking(fd, blocking)
-        payload = json.loads(raw)
+        payload = pipe_payload(sys.stdin.fileno())
         if not isinstance(payload, dict):
             return None, width
         columns = payload.get("terminal_width")
@@ -89,7 +102,7 @@ def checkout(path):
 def workspace_jobs(jobs, cwd):
     """Group matches by priority, preserving oldest-first order within each group."""
     if cwd is None:
-        return jobs
+        return []
     root = checkout(cwd)
     exact, related, descendants = [], [], []
     for row in jobs:
@@ -98,7 +111,7 @@ def workspace_jobs(jobs, cwd):
             exact.append(row)
         elif root and path.is_relative_to(root) and checkout(path) == root:
             related.append(row)
-        elif path.is_relative_to(cwd):
+        elif root is None and path.is_relative_to(cwd) and checkout(path) is None:
             descendants.append(row)
     return exact + related + descendants
 
@@ -117,15 +130,43 @@ def truncate_columns(text, width):
     return text
 
 
-def status_text(jobs, cwd, width, *, show_all=False):
-    matched = workspace_jobs(jobs, cwd)
+def host_jobs(jobs, host_pid):
+    legacy = {}
+    matched = []
+    for row in jobs:
+        owner = row.get("host_pid")
+        if "host_pid" not in row:
+            server = row["server_pid"]
+            if server not in legacy:
+                try:
+                    legacy[server] = agy_host_pid(server)
+                except (OSError, ValueError):
+                    legacy[server] = None
+            owner = legacy[server]
+        if type(owner) is int and owner == host_pid:
+            matched.append(row)
+    return matched
+
+
+def status_text(jobs, cwd, width, *, show_all=False, unfiltered=False):
+    if unfiltered:
+        matched = jobs
+    elif cwd is None:
+        matched = []
+    else:
+        try:
+            host = agy_host_pid()
+        except (OSError, ValueError):
+            matched = []
+        else:
+            matched = host_jobs(jobs, host) if host else workspace_jobs(jobs, cwd)
     count = len(jobs) if show_all else len(matched)
     if not count:
         return ""
     row = (matched or jobs)[0]
     frame = FRAMES[int(time.time()) % len(FRAMES)]
     label = "Codex" if count == 1 else f"Codex ×{count}"
-    if not matched:
+    if show_all:
         label += f" [{Path(row['workdir']).name}]"
     selection = "/".join(row[key] for key in ("model", "effort") if row.get(key))
     if selection:
@@ -133,9 +174,11 @@ def status_text(jobs, cwd, width, *, show_all=False):
     return truncate_columns(printable(f"{frame} {label} · {row['progress_summary']}"), width)
 
 
-def render_statusline(jobs, *, show_all=False):
+def render_statusline(jobs, *, show_all=False, workdir=None):
     if jobs:
-        line = status_text(jobs, *input_context(), show_all=show_all)
+        manual = sys.stdin is not None and sys.stdin.isatty()
+        line = status_text(jobs, *input_context(), show_all=show_all,
+                           unfiltered=manual or workdir is not None)
         if line:
             os.write(sys.stdout.fileno(), (line + "\n").encode("utf-8"))
 
@@ -144,13 +187,13 @@ def parse_args(argv):
     import argparse
     import math
 
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("job_id", nargs="?")
     parser.add_argument("--once", action="store_true")
     parser.add_argument("--interval", type=float, default=1)
     parser.add_argument("--workdir", type=Path)
     parser.add_argument("--all", dest="show_all", action="store_true",
-                        help="Include jobs from other workspaces on the status line.")
+                        help="Include jobs from other windows on the status line.")
     output = parser.add_mutually_exclusive_group()
     output.add_argument("--json", action="store_true")
     output.add_argument("--statusline", action="store_true")
@@ -182,7 +225,8 @@ def main(argv=None):
                     args = parse_args(argv)
             directory = state_directory()
             if directory and (directory / "active.json").is_file():
-                render_statusline(active_jobs(directory, args), show_all=bool(args and args.show_all))
+                render_statusline(active_jobs(directory, args), show_all=bool(args and args.show_all),
+                                  workdir=args.workdir if args else None)
         except (OSError, ValueError, TypeError, RuntimeError, OverflowError, KeyboardInterrupt, SystemExit):
             pass
         return 0

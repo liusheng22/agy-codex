@@ -25,10 +25,18 @@ THIS_FILE = Path(__file__).resolve()
 SERVER = THIS_FILE.parents[1] / "scripts" / "server.py"
 
 with mock.patch.object(sys, "path", [str(THIS_FILE.parents[1]), *sys.path]):
-    from scripts.ledger import progress_summary
+    from scripts.ledger import agy_host_pid, progress_summary
 
 
 class SummaryTests(unittest.TestCase):
+    @unittest.skipUnless(sys.platform in ("darwin", "linux"), "Native process ancestry")
+    def test_only_agy_can_own_a_window(self):
+        with mock.patch("scripts.ledger.process_info", side_effect=[(42, b"python3"), (12, b"sh"), (1, b"agy")]):
+            self.assertEqual(agy_host_pid(70), 12)
+        for parent in ((1, b"zsh"), (22, b"tmux"), (22, b"Terminal"), (1, b"agy-helper")):
+            with mock.patch("scripts.ledger.process_info", side_effect=[(42, b"python3"), parent]):
+                self.assertIsNone(agy_host_pid(70))
+
     def test_note_suppresses_commands_and_steps_are_optional(self):
         row = dict(elapsed_seconds=12, idle_seconds=0, progress_seq=8, files_changed_count=1,
                    last_command="python3 -B -c ... (exit 0)", last_note="checking docs")
@@ -120,6 +128,8 @@ def mock_codex(argv):
 
 
 class ServerTest(unittest.TestCase):
+    running_keys = {"job_id", "status", "elapsed_seconds", "progress_seq", "idle_seconds"}
+
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
@@ -278,6 +288,8 @@ class ServerTest(unittest.TestCase):
                 })
                 self.assertIs(props["include_progress"]["default"], False)
                 self.assertIn("progress_summary", tool["description"])
+                self.assertIn("report_progress: true", tool["description"])
+                self.assertIn("Stay silent", tool["description"])
                 self.assertIn("include_progress", tool["description"])
                 details = props["include_progress"]["description"]
                 for hint in ("Omit during normal polling", "progress_summary", "suspected stall"):
@@ -307,6 +319,14 @@ class ServerTest(unittest.TestCase):
         data = self.tool("get_codex_result", expect_error=True, job_id="missing", wait_seconds=101)
         self.assertIn("max_wait_seconds", data["error"])
         self.assertIn("restart", data["error"])
+        config.write_text('{"max_wait_seconds": 1800}', encoding="utf-8")
+        for name, args in (("get_codex_result", {"job_id": "missing"}),
+                           ("wait_codex_jobs", {"job_ids": ["missing"]})):
+            accepted = self.tool(name, expect_error=True, wait_seconds=1800, **args)
+            self.assertEqual(accepted["error"], "Unknown job: missing")
+            rejected = self.tool(name, expect_error=True, wait_seconds=1801, **args)
+            self.assertIn("at most 1800", rejected["error"])
+        config.write_text('{"max_wait_seconds": 100}', encoding="utf-8")
         self.env["AGY_CODEX_MAX_WAIT"] = "70"
         self.restart_server()
         result = self.request("initialize", {"protocolVersion": "2025-03-26"})["result"]
@@ -428,7 +448,7 @@ class ServerTest(unittest.TestCase):
         request = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}) + "\n"
         for value, limit, warning in [
             ("  ", 55, False), (" 120 ", 120, False), ("abc", 55, True),
-            ("0", 1, True), ("301", 300, True),
+            ("0", 1, True), ("301", 301, False), ("1800", 1800, False), ("1801", 1800, True),
         ]:
             with self.subTest(value=value):
                 process = subprocess.run(
@@ -572,7 +592,6 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(launch, {"job_id": job, "status": "running", **selection,
                                   "timeout_seconds": 0, "timeout_source": "default",
                                   "progress_seq": 0, "last_progress_kind": None, "idle_seconds": 0,
-                                  "progress_summary": "0s",
                                   "session_id": session, "elapsed_seconds": launch["elapsed_seconds"]})
         pending = self.send("tools/call", {"name": "get_codex_result", "arguments": {"job_id": job}})
         (self.root / "quiet.burst").touch()
@@ -587,13 +606,13 @@ class ServerTest(unittest.TestCase):
                 break
 
         lean = self.snapshot(job)
-        self.assertEqual(next(iter(lean)), "progress_summary")
-        self.assertIn("30 files", lean["progress_summary"])
-        self.assertEqual(lean, {"progress_summary": lean["progress_summary"], "idle_seconds": lean["idle_seconds"],
-                                "job_id": job, "status": "running", "session_id": session,
+        self.assertEqual(lean, {"idle_seconds": lean["idle_seconds"], "job_id": job, "status": "running",
                                 "elapsed_seconds": lean["elapsed_seconds"], "progress_seq": cursor,
-                                "last_progress_kind": "files_changed", "files_changed_count": len(files)})
+                                "files_changed_count": len(files)})
         detail = self.snapshot(job, include_progress=True)
+        self.assertIn("30 files", detail["progress_summary"])
+        self.assertEqual(detail["session_id"], session)
+        self.assertEqual(detail["last_progress_kind"], "files_changed")
         self.assertEqual(detail["files_changed"], files)
         self.assertEqual(detail["progress_events"], self.snapshot(job, after_progress=cursor - 20)["progress_events"])
         self.assertEqual(len(detail["progress_events"]), 20)
@@ -648,8 +667,7 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(group["finished_job_ids"], [fast])
         self.assertEqual(group["running_job_ids"], [slow])
         self.assertEqual((running["job_id"], finished["job_id"]), (slow, fast))
-        self.assertEqual(set(running), {"job_id", "status", "session_id", "elapsed_seconds",
-                                        "progress_seq", "last_progress_kind", "progress_summary", "idle_seconds"})
+        self.assertEqual(set(running), self.running_keys)
         self.assertEqual(running["status"], "running")
         self.assertEqual(finished, self.snapshot(fast))
 
@@ -998,7 +1016,7 @@ class ServerTest(unittest.TestCase):
         deadline = time.monotonic() + 5
         while True:
             self.assertLess(time.monotonic(), deadline)
-            row = self.snapshot(job)
+            row = self.snapshot(job, include_progress=True)
             if row["last_progress_kind"] == "command_finished":
                 break
             time.sleep(0.05)
@@ -1008,7 +1026,8 @@ class ServerTest(unittest.TestCase):
         while True:
             self.assertLess(time.monotonic(), deadline)
             output = subprocess.check_output([sys.executable, str(SERVER.with_name("watch.py")), "--statusline"],
-                                             env=self.env, text=True, timeout=3)
+                                             env=self.env, input=json.dumps({"cwd": str(self.repo)}),
+                                             text=True, timeout=3)
             if "last: pytest -q (exit 1)" in output:
                 break
             time.sleep(0.05)
@@ -1025,27 +1044,70 @@ class ServerTest(unittest.TestCase):
             time.sleep(0.05)
         self.assertNotIn("last_note_seq", active)
         self.assertNotIn("last_command_seq", active)
-        self.assertNotIn("steps", self.snapshot(job)["progress_summary"])
+        self.assertNotIn("steps", self.snapshot(job, include_progress=True)["progress_summary"])
         config = self.root / "config/agy-codex/config.json"
         config.parent.mkdir(parents=True, exist_ok=True)
-        config.write_text('{"show_steps": true}')
-        external = self.server_command_with_job_ids([], f'print(json.dumps(server.get_codex_result("{job}", 0)))')
+        config.write_text('{"show_steps": true, "report_progress": false}')
+        external = self.server_command_with_job_ids(
+            [], f'print(json.dumps(server.get_codex_result("{job}", 0, include_progress=True)))')
         stored = json.loads(subprocess.check_output(external, env=self.env, timeout=5))
-        for view in (self.snapshot(job), stored):
+        for view in (self.snapshot(job, include_progress=True), stored):
             self.assertEqual(view["last_command"], "pytest -q (exit 1)")
             self.assertTrue(view["progress_summary"].endswith(f"· {view['progress_seq']} steps · checking failure"))
             self.assertNotIn("pytest", view["progress_summary"])
             self.assertNotIn("last_command_seq", view)
             self.assertNotIn("last_note_seq", view)
-        config.write_text('{"show_steps": false}')
+        config.write_text('{"show_steps": false, "report_progress": true}')
         self.assertNotIn("steps", self.snapshot(job)["progress_summary"])
         self.finish(job, "note-after-command")
+
+    def test_report_progress_reloads_for_live_stored_and_batch_polls(self):
+        config = self.root / "config/agy-codex/config.json"
+        config.parent.mkdir(parents=True)
+        config.write_text('{"report_progress": true}')
+        launch = self.tool("start_codex", workdir=str(self.repo), task="monitor")
+        self.assertNotIn("progress_summary", launch)
+        self.assertNotIn("report_progress", launch)
+        job = launch["job_id"]
+        deadline = time.monotonic() + 5
+        while True:
+            self.assertLess(time.monotonic(), deadline)
+            active, = json.loads((self.root / "state/active.json").read_bytes())["jobs"]
+            if active.get("active_command"):
+                break
+            time.sleep(0.05)
+        external = self.server_command_with_job_ids([], f'''
+job = server.lookup("{job}")
+print(json.dumps([job.snapshot(), server.wait_codex_jobs(["{job}"], 0)["jobs"][0],
+                  job.snapshot(include_progress=True)]))
+''')
+        for enabled in (False, True, False):
+            config.write_text(json.dumps({"report_progress": enabled, "show_steps": True}))
+            stored, batch, detail = json.loads(subprocess.check_output(external, env=self.env, timeout=5))
+            self.assertEqual(detail["last_note"], "checking tests")
+            self.assertEqual(detail["active_command"], "pytest -q")
+            self.assertEqual(detail["last_command"], "ls (exit 0)")
+            self.assertEqual(detail["progress_events"], active["progress_events"])
+            live_batch, = self.tool("wait_codex_jobs", job_ids=[job], wait_seconds=0)["jobs"]
+            for view in (self.snapshot(job), live_batch, stored, batch):
+                self.assertEqual(view["job_id"], job)
+                self.assertEqual(view["status"], "running")
+                if enabled:
+                    self.assertEqual(set(view), self.running_keys | {"progress_summary", "report_progress"})
+                    self.assertEqual(list(view)[:2], ["progress_summary", "report_progress"])
+                    self.assertIs(view["report_progress"], True)
+                    self.assertTrue(view["progress_summary"].endswith(" steps · checking tests"))
+                    self.assertEqual(json.dumps(view).count("checking tests"), 1)
+                else:
+                    self.assertEqual(set(view), self.running_keys)
+        self.finish(job, "monitor")
 
     def test_notifications_and_live_views(self):
         def watch(*args):
             # watch.py writes UTF-8 bytes directly; decode as UTF-8 on every platform.
             return subprocess.check_output([sys.executable, str(SERVER.with_name("watch.py")), *args],
-                                           env=self.env, text=True, encoding="utf-8", timeout=3)
+                                           env=self.env, input=json.dumps({"cwd": str(self.repo)}),
+                                           text=True, encoding="utf-8", timeout=3)
 
         job = self.start("monitor", model="fixture", effort="low")
         deadline = time.monotonic() + 5
@@ -1061,6 +1123,13 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(row["last_command"], "ls (exit 0)")
         self.assertNotIn("last:", row["progress_summary"])
         self.assertIn("active_command_seconds", row)
+        self.assertEqual(set(self.snapshot(job)), self.running_keys)
+        listed, = self.tool("list_codex_jobs")["jobs"]
+        for detail in (listed, self.snapshot(job, include_progress=True), self.snapshot(job, after_progress=0)):
+            for key in ("last_note", "active_command", "last_command", "model", "effort", "progress_events"):
+                self.assertEqual(detail[key], row[key])
+            self.assertIn("active_command_seconds", detail)
+            self.assertIn("checking tests", detail["progress_summary"])
         line = watch("--statusline")
         self.assertIn("Codex (fixture/low) ·", line)
         self.assertIn("· checking tests", line)
@@ -1084,7 +1153,7 @@ class ServerTest(unittest.TestCase):
     def test_heartbeat_and_event_sequence(self):
         command = self.server_command_with_job_ids([], """
 target = SimpleNamespace(events=[], result=None, job_id="job",
-                         snapshot=lambda: {"progress_summary": "running"})
+                         running_fields=lambda: {"elapsed_seconds": 1, "idle_seconds": 1, "progress_seq": 0})
 progress = server.Progress([target], "poll")
 start = progress.last
 assert progress.update(start + 14) is None
@@ -1095,6 +1164,16 @@ assert progress.update(start + 30) is None
 assert progress.update(start + 31)["progress"] == 3
 """)
         subprocess.run(command, env=self.env, check=True, timeout=5)
+
+    def test_active_rows_publish_the_server_host(self):
+        self.restart_server(self.server_command_with_job_ids(["a" * 12], """
+server.ledger.host_pid = 31415
+server.main()
+"""))
+        job = self.start("host")
+        row, = json.loads((self.root / "state/active.json").read_bytes())["jobs"]
+        self.assertEqual((row["server_pid"], row["host_pid"]), (self.server.pid, 31415))
+        self.finish(job, "host")
 
     def test_multiple_servers_publish_and_remove_only_their_own_jobs(self):
         active = self.root / "state/active.json"
@@ -1110,7 +1189,7 @@ assert progress.update(start + 31)["progress"] == 3
             self.mock_invocation("foreign")
             rows = json.loads(active.read_bytes())["jobs"]
             self.assertCountEqual([row["server_pid"] for row in rows], [self.server.pid, other.pid])
-            self.assertEqual(next(iter(self.snapshot(second))), "progress_summary")
+            self.assertEqual(set(self.snapshot(second)), self.running_keys)
             other.communicate(timeout=6)
         self.assertEqual([row["job_id"] for row in json.loads(active.read_bytes())["jobs"]], [first])
         self.finish(first, "owner")
@@ -1118,7 +1197,7 @@ assert progress.update(start + 31)["progress"] == 3
         stale, = [row for row in rows if row["server_pid"] == other.pid]
         active.write_text(json.dumps({"jobs": [stale]}))
         view = subprocess.check_output([sys.executable, str(SERVER.with_name("watch.py")), "--statusline"],
-                                       env=self.env)
+                                       env=self.env, input=json.dumps({"cwd": str(self.repo)}).encode())
         self.assertEqual(view, b"")
 
     def test_ring_overflow_exposes_gap(self):

@@ -5,7 +5,9 @@ description: 在 Antigravity (agy) 中规划与验收，通过 agy-codex 将已�
 
 在 Antigravity (`agy`) 中加载已安装的 `agy-codex` Skill。用用户的语言说明目标和验收条件，并在同一轮启动已授权的实施或审查。纯问答和仅要方案的请求由当前会话处理。
 
-保存返回的 `job_id`，用 `get_codex_result` 只传编号，静默等待任务结束。并行任务用 `wait_codex_jobs` 合并等待，默认在首个任务结束时返回，再传入剩余编号。需要等齐时传 `wait_all: true`。仅在用户询问实时进度或疑似卡住时，才用 `wait_seconds: 0` 配合 `include_progress: true` 或进度游标。
+保存返回的 `job_id`，用 `get_codex_result` 只传编号，静默等待任务结束。并行任务用 `wait_codex_jobs` 合并等待，默认在首个任务结束时返回，再传入剩余编号。需要等齐时传 `wait_all: true`。仅在排障时用 `wait_seconds: 0` 配合 `include_progress: true` 或单任务游标 `after_progress`。
+
+普通轮询返回 `running` 时，若没有 `report_progress: true`，完全静默，不分析、不播报。仅在有该标记且 `progress_summary` 显示实质新阶段时，用用户语言简短播报一行。无论是否播报，都在同一轮立即继续轮询。
 
 独立只读任务可并行，多路 Git 实施优先使用隔离工作树。可委派轻量子 Agent 启动任务、静默轮询、运行约定测试和收集差异片段。主会话负责规划、审查关键差异与行为、整合并最终验收。返工时沿用返回的 `session_id`。用户叫停时使用 `cancel_codex`。
 

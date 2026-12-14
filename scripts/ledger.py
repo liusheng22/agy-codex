@@ -10,13 +10,52 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 try:  # Installed as the agy_codex package
-    from .config import atomic_json, env_value, show_steps_enabled
+    from .config import atomic_json, env_value, report_progress_enabled, show_steps_enabled
 except ImportError:  # Executed directly as scripts/ledger.py
-    from config import atomic_json, env_value, show_steps_enabled
+    from config import atomic_json, env_value, report_progress_enabled, show_steps_enabled
 
 
 def utc_now():
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def process_info(pid):
+    """Read (parent PID, command name) without spawning ps on each refresh."""
+    if sys.platform == "darwin":
+        import ctypes
+        import struct
+
+        # Darwin PROC_PIDT_SHORTBSDINFO (13), struct proc_bsdshortinfo.
+        info = ctypes.create_string_buffer(64)
+        libproc = ctypes.CDLL("/usr/lib/libproc.dylib")
+        if libproc.proc_pidinfo(pid, 13, 0, info, len(info)) != len(info):
+            raise ProcessLookupError(pid)
+        current, parent, name = struct.unpack_from("=II8x16s", info)
+        if current != pid:
+            raise ProcessLookupError(pid)
+        return parent, name.partition(b"\0")[0]
+    stat = Path(f"/proc/{pid}/stat").read_bytes()
+    command, _, fields = stat.rpartition(b") ")
+    _, parent, _ = fields.split(None, 2)
+    return int(parent), command.partition(b"(")[2]
+
+
+def agy_host_pid(server_pid=None):
+    """Return None for other clients. Failed lookups must not widen the scope."""
+    if sys.platform not in ("darwin", "linux"):
+        return None
+    pid = process_info(server_pid)[0] if server_pid is not None else os.getppid()
+    # Native agy starts both programs directly. Allow short command wrappers.
+    for _ in range(5):
+        if pid <= 1:
+            break
+        parent, name = process_info(pid)
+        if name == b"agy":
+            return pid
+        if name in (b"tmux", b"Terminal", b"codex"):
+            break
+        pid = parent
+    return None
 
 
 def pid_alive(pid):
@@ -73,6 +112,17 @@ def progress_summary(row, *, show_steps=False):
     if detail:
         parts.append(detail)
     return " · ".join(parts)
+
+
+def poll_snapshot(row):
+    """Allow only counters and the job handle through normal running polls."""
+    view = {key: row[key] for key in ("status", "elapsed_seconds", "idle_seconds", "progress_seq", "job_id")}
+    if row.get("files_changed_count"):
+        view["files_changed_count"] = row["files_changed_count"]
+    if report_progress_enabled():
+        summary = progress_summary(row, show_steps=show_steps_enabled())
+        return {"progress_summary": summary, "report_progress": True, **view}
+    return view
 
 
 def progress_detail(events, cursor):
@@ -170,7 +220,19 @@ class StoredJob:
     def ready(self, cursor):
         return self.result is not None or (cursor is not None and self.active.get("progress_seq", 0) > cursor)
 
+    def running_fields(self):
+        fields = {"elapsed_seconds": self.seconds, "idle_seconds": self.seconds,
+                  "progress_seq": 0, "last_progress_kind": None}
+        for key in (*fields, "active_command", "active_command_seconds", "last_command",
+                    "last_note", "files_changed_count"):
+            if self.active.get(key) is not None:
+                fields[key] = self.active[key]
+        return {"job_id": self.job_id, "status": "running", **fields}
+
     def snapshot(self, cursor=None, include_progress=False):
+        detailed = include_progress or cursor is not None
+        if self.result is None and not detailed:
+            return poll_snapshot(self.running_fields())
         view = {**self.selection, **(self.result or {"status": "running"}),
                 "job_id": self.job_id, "elapsed_seconds": self.seconds}
         if self.session_id is not None:
@@ -178,15 +240,10 @@ class StoredJob:
         if view["status"] == "interrupted":
             view.update(workdir=str(self.workdir), task_preview=self.task_preview)
         if self.result is None:
-            fields = {"elapsed_seconds": self.seconds, "idle_seconds": self.seconds,
-                      "progress_seq": 0, "last_progress_kind": None}
-            for key in (*fields, "active_command", "active_command_seconds", "last_command",
-                        "last_note", "files_changed_count"):
-                if self.active.get(key) is not None:
-                    fields[key] = self.active[key]
+            fields = self.running_fields()
             summary = progress_summary(fields, show_steps=show_steps_enabled())
             view = {"progress_summary": summary, **view, **fields}
-        if include_progress or cursor is not None:
+        if detailed:
             view.update(progress_detail(self.events, cursor))
             if self.events:
                 view["last_progress"] = self.events[-1]
@@ -196,6 +253,10 @@ class StoredJob:
 class Ledger:
     def __init__(self):
         self.directory = None
+        try:
+            self.host_pid = agy_host_pid()
+        except (OSError, ValueError):
+            self.host_pid = None  # Readers can retry via server_pid.
         self.last_write = 0
         try:
             self.directory = state_directory()

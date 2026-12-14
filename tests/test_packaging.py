@@ -66,6 +66,10 @@ class PackagingTests(unittest.TestCase):
         self.assertIn("name: codex-orchestrator", front)
         self.assertIn("skills:", front)
         self.assertIn("skills/agy-codex", front)
+        for prompt in (text, (ROOT / "SKILL.md").read_text(encoding="utf-8")):
+            for phrase in ("report_progress: true", "progress_summary", "statusLine", "same turn",
+                           "include_progress", "after_progress"):
+                self.assertIn(phrase, prompt)
 
     def test_plugin_skill_matches_standalone_copy(self):
         skill = ROOT / "SKILL.md"
@@ -207,6 +211,8 @@ elif sys.argv[1:3] == ["plugin", "list"]:
     def test_pypi_and_registry_metadata(self):
         manifest = json.loads((ROOT / "plugin.json").read_text(encoding="utf-8"))
         version = manifest["version"]
+        changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+        self.assertEqual(changelog.splitlines()[2], f"## v{version}")
         server = json.loads((ROOT / "server.json").read_text(encoding="utf-8"))
         self.assertEqual(server["name"], "io.github.liusheng22/agy-codex")
         self.assertEqual(server["version"], version)

@@ -45,7 +45,7 @@ class ConfigTest(unittest.TestCase):
         os.environ.update(AGY_CODEX_MAX_WAIT=" ", CODEX_EXECUTOR_MAX_WAIT=" 74 ",
                           AGY_CODEX_MODEL=" primary ", CODEX_EXECUTOR_MODEL="legacy",
                           CODEX_EXECUTOR_PROFILE=" local ")
-        self.write(max_wait_seconds=301, **forbidden, projects={
+        self.write(max_wait_seconds=1801, **forbidden, projects={
             str(self.repo): {**forbidden, "max_wait_seconds": 10, "effort": "invalid", "timeout": True}})
         errors = io.StringIO()
         with contextlib.redirect_stderr(errors):
@@ -61,6 +61,34 @@ class ConfigTest(unittest.TestCase):
         self.assertIsNone(settings["effort"])
         os.environ.update(AGY_CODEX_CONFIG=" ", CODEX_EXECUTOR_CONFIG=f" {self.path} ")
         self.assertEqual(config.config_path(), self.path)
+
+    def test_max_wait_bounds(self):
+        self.assertEqual(config.resolve_max_wait(), (55, "default"))
+        self.assertEqual(config.MAX_WAIT_LIMIT, 1800)
+        for value in (1, 301, 1800):
+            self.write(max_wait_seconds=value)
+            self.assertEqual(config.resolve_max_wait(), (value, str(self.path)))
+        for value in (True, 0, 1801, 1800.0, "1800"):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                config.validate("max_wait_seconds", value)
+
+    def test_report_progress_is_a_global_json_boolean(self):
+        self.assertFalse(config.report_progress_enabled())
+        self.assertTrue(config.report_progress_enabled({"report_progress": True}))
+        for value in (0, 1, "true", "false", [], None):
+            with self.subTest(value=value), contextlib.redirect_stderr(io.StringIO()) as errors:
+                self.write(report_progress=value, projects={str(self.repo): {"report_progress": True}})
+                row = config.resolve_settings(self.repo)
+                self.assertIs(row["report_progress"], False)
+                self.assertEqual(row["report_progress_source"], "default")
+                self.assertFalse(config.report_progress_enabled())
+                self.assertIn("Invalid or unsupported setting: report_progress", errors.getvalue())
+                self.assertIn("Unsupported setting: report_progress", errors.getvalue())
+        self.write(report_progress=True)
+        self.assertTrue(config.report_progress_enabled())
+        self.assertFalse(config.report_progress_enabled({}))
+        self.path.write_text("{")
+        self.assertFalse(config.report_progress_enabled())
 
     def test_show_steps_is_a_global_json_boolean(self):
         self.assertFalse(config.show_steps_enabled())
@@ -110,6 +138,20 @@ class ConfigTest(unittest.TestCase):
             return result.stdout
 
         cli("set", "--timeout", "7", "--max-wait", "98")
+        defaults = json.loads(cli("show", "--json"))
+        self.assertIs(defaults["report_progress"], False)
+        self.assertEqual(defaults["report_progress_source"], "default")
+        for flag, expected, key in (("--report-progress", True, "report_progress"),
+                                    ("--no-report-progress", False, "report-progress")):
+            cli("set", flag)
+            report = json.loads(cli("show", "--json"))
+            self.assertIs(report["report_progress"], expected)
+            self.assertEqual(report["report_progress_source"], str(self.path))
+            cli("unset", key)
+            self.assertNotIn("report_progress", json.loads(self.path.read_bytes()))
+            cli("set", "--workdir", str(self.repo), flag, code=2)
+            cli("unset", "--workdir", str(self.repo), key, code=2)
+        cli("set", "--report-progress", "--no-report-progress", code=2)
         self.assertEqual(json.loads(cli("show", "--json"))["show_steps_source"], "default")
         for flag, expected, key in (("--show-steps", True, "show_steps"), ("--no-show-steps", False, "show-steps")):
             cli("set", flag)
@@ -123,7 +165,7 @@ class ConfigTest(unittest.TestCase):
         cli("set", "--workdir", "~/group/*", "--profile", "work", "--effort", "low")
         before = self.path.read_bytes()
         for args in (("--timeout", "-1"), ("--effort", "bad"), ("--max-wait", "0"),
-                     ("--workdir", "~/group/*", "--max-wait", "99"), ("--model", " ")):
+                     ("--max-wait", "1801"), ("--workdir", "~/group/*", "--max-wait", "99"), ("--model", " ")):
             cli("set", *args, code=2)
         cli("unset", "unknown", code=2)
         self.assertEqual(self.path.read_bytes(), before)

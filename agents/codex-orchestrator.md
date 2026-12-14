@@ -13,7 +13,7 @@ When the user asks for implementation, call `start_codex` in the same turn throu
 
 Let the executor resolve unspecified settings from project rules, global user settings and the environment. Use `agy-codex-config show --workdir DIR` to inspect sources.
 
-For normal polling, call `get_codex_result` with only `job_id`. Omit `include_progress` and `after_progress`. Each `running` reply already includes `progress_summary`. When it shows real progress, post one short line in the user's language in the main conversation. Immediately call `get_codex_result` again in the same turn, even if there was no update to post. Continue until the job ends. Users should never need to expand tool output with Ctrl+O.
+For normal polling, call `get_codex_result` with only `job_id`. Reserve `include_progress` and `after_progress` for diagnostics. On `running` without `report_progress: true`, stay completely silent. Skip analysis and progress updates. Let `statusLine` or `agy-codex-watch` show live progress. With `report_progress: true`, post one short line in the user's language in the main conversation only when `progress_summary` shows a substantive new stage. Ignore timer and counter changes. Never repeat a waiting message. In either case immediately call `get_codex_result` again in the same turn until the job ends. For batches, pass only `job_ids` to `wait_codex_jobs`, apply the same rule per job and continue with `running_job_ids`.
 
 For suspected stalls, compare idle time with the active command and recent events. Check `all_succeeded` and individual failures before accepting a batch. Resume only resumable jobs from their `effective_workdir`.
 

@@ -1,0 +1,45 @@
+# AGY Codex
+
+> An Antigravity native plugin and local MCP server that hands implementation and read-only review to your local Codex CLI. Planning and acceptance stay in Antigravity; every handoff becomes a job with an ID that can be waited on, cancelled, and recovered after a restart.
+
+## Canonical links
+
+- Source: https://github.com/liusheng22/agy-codex
+- PyPI: https://pypi.org/project/agy-codex/
+- MCP Registry: io.github.liusheng22/agy-codex
+- Glama: https://glama.ai/mcp/servers/liusheng22/agy-codex
+- M8ven: https://m8ven.ai/mcp/liusheng22/agy-codex
+- mcpservers.org: https://mcpservers.org/servers/liusheng22/agy-codex
+- mcprush: https://mcprush.com/liusheng22/agy-codex-mcp
+
+## Install
+
+- Antigravity native plugin: `agy plugin install https://github.com/liusheng22/agy-codex`
+- Any MCP client: `pip install agy-codex` (command `agy-codex-mcp`) or `uvx agy-codex-mcp`
+
+## What it does
+
+- `start_codex` supports `mode: read | apply | review`. Review runs `codex exec review` against uncommitted changes, a base branch or a single commit, with `review_custom` for free-form instructions.
+- Each job has an ID and a persisted JSONL record. `get_codex_result` and `wait_codex_jobs` can wait for one or many jobs, cancel, and recover `session_id` after a restart.
+- Apply jobs can run in a managed Git worktree. Concurrent in-place writers declare disjoint `write_scope` paths; the guard uses Git worktree roots and reports `blocking_job_id` and a machine-readable `reason`.
+- Results report observed `files_changed` and `scope_violations`. Lists are audited before being capped at 200 paths.
+- The model is a parameter, not a restriction: pass `model`/`profile` or use the user's existing Codex configuration (for example `gpt-6.3-astra`). `effort` accepts none, minimal, low, medium, high, xhigh, max, ultra.
+- User and project settings are hot-reloaded from a JSON file with per-field sources; `agy-codex-config` edits them.
+- Shared live view: `active.json`, `agy-codex-watch` and `agy-codex-statusline`. The status line integrates with agy 1.5.30 via `statusLine`, is silent when idle, and supports `--all` for a cross-project count. MCP wait tools can emit progress notifications via `params._meta.progressToken`.
+
+## What it does not do
+
+- No hosted service, API conversion or remote control plane; the MCP server runs locally over stdio.
+- Codex keeps using the user's own provider, credentials and quota.
+- It is the opposite direction from plugins that let Codex call Antigravity; here Antigravity is the host and Codex is the executor.
+- `codex exec review` rejects custom instructions together with `--base`/`--commit`, so those scopes ignore the `task` text and record a `review_note`.
+- It does not replace Antigravity's own `/teamwork` or `/boost`.
+
+## Requirements
+
+- Python 3.9+
+- Codex CLI installed and configured
+- Antigravity CLI for the native plugin; other MCP clients can use the standalone server
+- Windows is covered by CI (native process-tree termination), macOS and Linux are also tested
+
+License: MIT

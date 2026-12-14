@@ -21,14 +21,14 @@ if __package__:
                          resolve_settings, show_steps_enabled)
     from .execute import (APPLY_SANDBOX, SANDBOX, WINDOWS_CANCEL_FILE, WindowsProcessCleanupError,
                           git_head, limit_files, review_selection, stop_child)
-    from .ledger import Ledger, StoredJob, progress_detail, progress_summary, utc_now
+    from .ledger import Ledger, StoredJob, poll_snapshot, progress_detail, progress_summary, utc_now
     from .version import VERSION
 else:
     from config import (EFFORTS, config_path, git_root, invalid_timeout_message, resolve_max_wait,
                         resolve_settings, show_steps_enabled)
     from execute import (APPLY_SANDBOX, SANDBOX, WINDOWS_CANCEL_FILE, WindowsProcessCleanupError,
                          git_head, limit_files, review_selection, stop_child)
-    from ledger import Ledger, StoredJob, progress_detail, progress_summary, utc_now
+    from ledger import Ledger, StoredJob, poll_snapshot, progress_detail, progress_summary, utc_now
     from version import VERSION
 
 
@@ -65,8 +65,8 @@ STRINGS = {"type": "array", "items": STRING}
 FLAG = {"type": "boolean", "default": False}
 INCLUDE_PROGRESS = {
     **FLAG,
-    "description": "Defaults to false. Omit during normal polling. Each running job already includes "
-                   "progress_summary. Set true only to inspect raw events for a suspected stall.",
+    "description": "Omit during normal polling. Set true only to inspect progress_summary, commands "
+                   "and raw events for a suspected stall.",
 }
 TOOLS = [
     tool("start_codex", "Start a local Codex task and return its job ID. Use mode=review to run codex exec review against uncommitted changes, a base branch, a single commit, or with a custom prompt.", {
@@ -97,9 +97,10 @@ TOOLS = [
         "idempotentHint": False,
         "openWorldHint": True,
     }),
-    tool("get_codex_result", "For normal polling, pass only job_id. Running responses already include "
-         "progress_summary. Use include_progress or after_progress only to investigate a suspected stall "
-         "or explicitly inspect detailed events.", {
+    tool("get_codex_result", "For normal polling, pass only job_id. Minimal running replies save tokens. "
+         "Stay silent unless report_progress: true and progress_summary shows a new stage, then post one "
+         "short line in the user's language. Immediately poll again. Use include_progress or after_progress "
+         "only for diagnostics.", {
         "job_id": STRING,
         "wait_seconds": WAIT_SECONDS,
         "after_progress": {"type": "integer", "minimum": 0,
@@ -133,7 +134,9 @@ TOOLS = [
         "openWorldHint": False,
     }),
     tool("wait_codex_jobs", "Wait for any or all listed jobs to finish. For normal polling, pass only job_ids. "
-         "Each running snapshot includes progress_summary. Omit include_progress unless diagnosing a stall.", {
+         "Minimal running replies save tokens. Stay silent unless a job has report_progress: true and "
+         "progress_summary shows a new stage, then post one short line in the user's language. "
+         "Continue with running_job_ids. Use include_progress only for diagnostics.", {
         "job_ids": {**STRINGS, "minItems": 1, "description": "Job IDs to wait for."},
         "wait_seconds": WAIT_SECONDS,
         "wait_all": {**FLAG, "description": "Wait until all listed jobs finish instead of waking on the first completion."},
@@ -461,7 +464,7 @@ class Job:
             cursor is not None and self.events and self.events[-1]["seq"] > cursor
         )
 
-    def running_snapshot(self):
+    def running_fields(self):
         now = time.monotonic()
         last = self.events[-1] if self.events else {}
         row = {"status": "running", "elapsed_seconds": self.elapsed(),
@@ -477,24 +480,32 @@ class Job:
             row["last_note"] = self.last_note
         if self.file_count:
             row["files_changed_count"] = self.file_count
-        summary = progress_summary(row, show_steps=show_steps_enabled())
-        return {"progress_summary": summary, **row}
+        return row
+
+    def running_snapshot(self):
+        return poll_snapshot(self.running_fields())
+
+    def progress_row(self):
+        row = self.running_fields()
+        return {"progress_summary": progress_summary(row, show_steps=show_steps_enabled()), **row}
 
     def active_row(self):
-        row = self.running_snapshot()
+        row = self.progress_row()
         for key in ("model", "effort", "active_command", "last_note"):
             row.setdefault(key, self.selection.get(key))
         row.update(workdir=str(self.workdir), started_at=self.started_at, server_pid=os.getpid(),
                    updated_at=time.time(), files_changed_count=self.file_count,
                    progress_events=list(self.events)[-8:])
+        if ledger.host_pid is not None:
+            row["host_pid"] = ledger.host_pid
         return row
 
     def snapshot(self, cursor=None, include_progress=False):
         detailed = include_progress or cursor is not None
         if self.result is None:
-            view = self.running_snapshot()
             if not detailed:
-                return view
+                return self.running_snapshot()
+            view = self.progress_row()
             view.update(self.selection)
             if self.files:
                 view["files_changed"] = list(self.files)[:200]
@@ -646,7 +657,7 @@ def start_codex(workdir, task=None, mode="read", model=None, effort=None,
         prune_finished()
         ledger.publish(jobs.values(), force=True)
         changed.notify_all()
-        response = {**job.snapshot(), **job.selection}
+        response = {**job.running_fields(), **job.selection}
         if warn_git:
             response["warning"] = "Git repository detected; prefer worktree:true for isolated parallel writes."
         return response
@@ -682,7 +693,7 @@ class Progress:
                 continue
             self.sequences[job.job_id] = seq
             if job.result is None:
-                message = job.snapshot()["progress_summary"]
+                message = progress_summary(job.running_fields(), show_steps=show_steps_enabled())
             else:
                 message = job.result["status"]
             messages.append(f"{job.job_id} {message}")
@@ -819,13 +830,18 @@ def list_codex_jobs(status="all", workdir=None):
                 if not root or not any(p.is_relative_to(root) and git_root(p) == root
                                        for p in {job.workdir, effective}):
                     continue
-            summary = job.snapshot()["progress_summary"] if running else job.result["status"]
-            rows.append({"job_id": job.job_id, "status": "running" if running else job.result["status"],
-                         "effective_workdir": str(effective), "progress_summary": summary,
+            if running:
+                progress = job.running_fields()
+                progress["progress_summary"] = progress_summary(progress, show_steps=show_steps_enabled())
+                progress.update(progress_detail(job.events, None))
+            else:
+                progress = {"job_id": job.job_id, "status": job.result["status"],
+                            "progress_summary": job.result["status"], "elapsed_seconds": job.elapsed()}
+            rows.append({**progress, "effective_workdir": str(effective),
                          "model": job.selection.get("model"), "effort": job.selection.get("effort"),
                          "mode": job.selection["mode"], "workdir": str(job.workdir),
                          "worktree": job.worktree, "session_id": job.session_id,
-                         "elapsed_seconds": job.elapsed(), "task_preview": job.task_preview,
+                         "task_preview": job.task_preview,
                          "last_progress": job.events[-1] if job.events else None})
     return {"status": "completed", "jobs": rows}
 

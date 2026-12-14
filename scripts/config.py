@@ -11,9 +11,9 @@ from pathlib import Path
 
 EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra")
 FIELDS = ("model", "effort", "profile", "timeout")
-GLOBAL_FIELDS = (*FIELDS, "max_wait_seconds", "show_steps")
+GLOBAL_FIELDS = (*FIELDS, "max_wait_seconds", "show_steps", "report_progress")
 MAX_WAIT_DEFAULT = 55
-MAX_WAIT_LIMIT = 300
+MAX_WAIT_LIMIT = 1800
 
 
 def env_setting(suffix, default=""):
@@ -115,7 +115,7 @@ def validate(key, value):
     elif key == "max_wait_seconds":
         if type(value) is int and 1 <= value <= MAX_WAIT_LIMIT:
             return value
-    elif key == "show_steps":
+    elif key in ("show_steps", "report_progress"):
         if type(value) is bool:
             return value
     elif key in FIELDS and isinstance(value, str) and value.strip() and "\0" not in value:
@@ -170,13 +170,21 @@ def load_config():
     return result
 
 
-def show_steps_enabled():
-    """Read only the display flag without resolving projects or emitting TUI diagnostics."""
+def display_flag(key):
+    """Read a global display flag without resolving projects or emitting TUI diagnostics."""
     try:
         path = config_path()
-        return path.is_file() and read_config(path).get("show_steps") is True
+        return path.is_file() and read_config(path).get(key) is True
     except (OSError, ValueError, RuntimeError):
         return False
+
+
+def show_steps_enabled():
+    return display_flag("show_steps")
+
+
+def report_progress_enabled(data=None):
+    return display_flag("report_progress") if data is None else data.get("report_progress") is True
 
 
 def resolve_max_wait(data=None):
@@ -207,7 +215,9 @@ def resolve_settings(workdir, **explicit):
     wait, source = resolve_max_wait(data)
     result = {"max_wait_seconds": wait, "max_wait_source": source,
               "show_steps": data.get("show_steps", False),
-              "show_steps_source": str(config_path()) if "show_steps" in data else "default"}
+              "show_steps_source": str(config_path()) if "show_steps" in data else "default",
+              "report_progress": report_progress_enabled(data),
+              "report_progress_source": str(config_path()) if "report_progress" in data else "default"}
     for key in FIELDS:
         if explicit.get(key) is not None:
             value = validate(key, explicit[key])
@@ -259,9 +269,10 @@ def main():
     for key in FIELDS:
         change.add_argument("--" + key, type=int if key == "timeout" else str)
     change.add_argument("--max-wait", dest="max_wait_seconds", type=int)
-    steps = change.add_mutually_exclusive_group()
-    steps.add_argument("--show-steps", action="store_true", default=None)
-    steps.add_argument("--no-show-steps", dest="show_steps", action="store_false", default=None)
+    for flag in ("show-steps", "report-progress"):
+        group = change.add_mutually_exclusive_group()
+        group.add_argument("--" + flag, action="store_true", default=None)
+        group.add_argument("--no-" + flag, dest=flag.replace("-", "_"), action="store_false", default=None)
     remove.add_argument("keys", nargs="*")
     args = parser.parse_args()
     path = config_path()
@@ -291,14 +302,15 @@ def main():
             updates = {k: validate(k, v) for k, v in vars(args).items()
                        if k not in ("action", "workdir") and v is not None}
             if not updates or not updates.keys() <= set(allowed):
-                raise ValueError("Supply a valid setting. --max-wait and --[no-]show-steps are global only.")
+                raise ValueError("Supply a valid setting. --max-wait, --[no-]show-steps and "
+                                 "--[no-]report-progress are global only.")
             target.update(updates)
         else:
             for key in args.keys or allowed:
                 if key in ("max-wait", "max_wait"):
                     key = "max_wait_seconds"
-                elif key == "show-steps":
-                    key = "show_steps"
+                elif key in ("show-steps", "report-progress"):
+                    key = key.replace("-", "_")
                 if key not in allowed:
                     raise ValueError(f"Unsupported setting: {key}")
                 target.pop(key, None)

@@ -141,7 +141,7 @@ agy
 
 1. **用户**「`/agy-codex` 请让 Codex 创建 `check.txt`，内容恰好为 `ok` 加一个换行。读回文件，核对内容。」
 2. **客户端**调用 `start_codex`，传入 `{"workdir":"/absolute/path/to/demo","task":"创建 check.txt，内容恰好为 ok 加一个换行，并验证。","mode":"apply"}`，保存返回的 `job_id`。
-3. **客户端**调用 `get_codex_result`，只传 `{"job_id":"JOB_ID"}`，静默等待任务结束，默认最多等 55 秒。若返回 `running`，重复同一调用。需要即时查看进度时，再加上 `"wait_seconds":0` 和 `"include_progress":true`。
+3. **客户端**调用 `get_codex_result`，只传 `{"job_id":"JOB_ID"}`，静默等待任务结束，默认最多等 55 秒。若返回 `running`，重复同一调用。排障时再加上 `"wait_seconds":0` 和 `"include_progress":true`。
 4. **客户端**收到 `completed` 后读取摘要，在示例目录执行 `printf 'ok\n' | cmp - check.txt`。**核对通过后回复**「Codex 已创建 `check.txt`，内容恰好是 `ok` 加一个换行。」
 5. **用户**「继续刚才的 Codex 会话，解释你怎么验证的。」**客户端**再次调用 `start_codex`，传入相同的 `workdir`、新的 `task`、`mode: "read"` 和上次结果中的 `session_id`。客户端轮询**新的** `job_id`，再转述验证方法。
 
@@ -162,7 +162,7 @@ agy
 
 ## 控制宿主 Token 消耗
 
-单任务只传编号，静默等待。多个任务用一次 `wait_codex_jobs` 查询，下次只传返回的 `running_job_ids`。后续步骤需要全部结果时，传 `wait_all: true`。仅在用户询问实时进度或怀疑任务停滞时查询详细事件。
+单任务只传编号，静默等待。多个任务用一次 `wait_codex_jobs` 查询，下次只传返回的 `running_job_ids`。后续步骤需要全部结果时，传 `wait_all: true`。仅在排障时查询详细事件。
 
 在 agy 等支持轻量子 Agent 的宿主中，可以委派子 Agent 派发任务、静默轮询、运行约定测试，并收集 `git diff --stat` 和关键差异片段。主模型负责规划、检查关键差异和实际行为，并作出最终验收判断。按需读取相关代码，避免反复通读整个文件。独立里程碑之间可执行 `/compact` 或开启新会话。
 
@@ -186,7 +186,7 @@ agy
 | 工具 | 参数 | 返回值与用法 |
 | --- | --- | --- |
 | `start_codex` | 必填 `workdir`，其余参数按模式填写，见下表。 | 启动任务，返回 `job_id`。 |
-| `get_codex_result` | `job_id`，可选 `wait_seconds`（0 到当前等待窗口，默认 55，见[环境变量](#环境变量)）、`include_progress`（默认 `false`）、`after_progress`（非负整数）。 | 默认等到任务结束或本次等待到期。运行中首个字段为 `progress_summary`，同时返回空闲时长、编号、状态和耗时，有数据时附会话编号、最新事件序号与类型、变更文件数。结束时返回启动参数、结果和已报告的文件路径。传 `include_progress: true` 可查看最近最多 20 条事件及已报告的路径。传游标还会在有新事件时提前返回最多 20 条增量事件。出现 `progress_truncated` 时检查 `oldest_available_seq` 是否存在缺口。`has_more` 为真时用 `next_cursor` 翻页，否则用 `last_progress.seq`。 |
+| `get_codex_result` | `job_id`，可选 `wait_seconds`（0 到当前等待窗口，默认 55，见[环境变量](#环境变量)）、`include_progress`（默认 `false`）、`after_progress`（非负整数）。 | 默认等到任务结束或本次等待到期。普通轮询在运行中仅返回 `job_id`、`status`、`elapsed_seconds`、`idle_seconds`、`progress_seq`，文件变更数非零时附 `files_changed_count`。开启播报后在开头增加 `progress_summary` 和 `report_progress: true`。结束时返回启动参数、结果和已报告的文件路径。传 `include_progress: true` 可查看最近最多 20 条事件及已报告的路径。传游标还会在有新事件时提前返回最多 20 条增量事件。出现 `progress_truncated` 时检查 `oldest_available_seq` 是否存在缺口。`has_more` 为真时用 `next_cursor` 翻页，否则用 `last_progress.seq`。 |
 | `wait_codex_jobs` | 非空的 `job_ids` 数组，可选 `wait_seconds`（同上）、`wait_all` 和 `include_progress`（均默认 `false`）。 | 默认等任一任务结束，传 `wait_all: true` 则等全部结束，到达本次等待时限也会返回。结果含 `all_done`、已结束和运行中的编号，以及按输入顺序去重的任务快照。检查 `all_succeeded`、`failed_job_ids`、`timeout_job_ids` 和 `cancelled_job_ids`。 |
 | `cancel_codex` | `job_id` | 停止正在运行的任务。再次取消已结束的任务会返回原结果及 `already_finished: true`。取消后核查已写入的文件。 |
 | `list_codex_jobs` | 可选 `status`（默认 `all`，也可用 `running` 或 `finished`）及 `workdir`（绝对路径）。 | 返回内存和磁盘中的任务，包含编号、状态、工作目录和任务预览。按工作树过滤时包含子目录任务，可查看 `model`、`effort`、`progress_summary` 和 `effective_workdir`。 |
@@ -212,11 +212,19 @@ agy
 
 ### 实时进度与恢复
 
-单行摘要由 Python 根据原生事件生成。怀疑停滞时，对照 `idle_seconds`、`progress_seq`、`active_command_seconds` 和 `last_note` 判断命令是否仍在执行。两个等待工具均支持 `params._meta.progressToken`。提供令牌后，进度变化或静默满 15 秒时收到 `notifications/progress`。Codex 提供的 `usage` 会保留在最终结果中。
+两个等待工具对每个运行中任务使用相同的返回格式。默认静默，立即继续轮询。仅当返回含 `report_progress: true` 且 `progress_summary` 显示实质新阶段时，用用户语言简短播报一行，随即继续轮询。怀疑停滞时，传 `include_progress: true` 或用单任务游标 `after_progress` 获取详情，对照 `idle_seconds`、`progress_seq`、`active_command_seconds` 和 `last_note` 判断命令是否仍在执行。两个等待工具均支持 `params._meta.progressToken`。提供令牌后，进度变化或静默满 15 秒时收到 `notifications/progress`。Codex 提供的 `usage` 会保留在最终结果中。
 
 启用持久化时，多个服务进程共用任务目录下的 `active.json`。其中包含命令和消息预览、每个活跃任务最近 8 条事件，请妥善保管。用 `agy-codex-watch JOB_ID` 跟踪指定任务。状态栏空闲时输出为空，源码版可用 `python3 scripts/watch.py --statusline`。续接前检查 `resumable`、`effective_workdir` 和 `write_scope`。
 
-### 在 agy 状态栏查看 Codex 进度（v2.8.0）
+### 在 agy 状态栏查看 Codex 进度
+
+最省宿主额度的组合是保持 `report_progress` 默认值 `false`，用 `statusLine` 或 `agy-codex-watch` 直接读取本地进度，并在客户端已验证的超时范围内调大 `max_wait_seconds`，减少轮询轮次。单次等待可设为 1–1800 秒，默认 55 秒，为 60 秒超时的客户端留出通信余量。
+
+实测 `agy 1.5.30` 的单次 MCP 调用硬超时为 `3m0s`（180 秒）。在 `agy` 中，建议将 `max_wait_seconds` 设为 100–150 秒，为通信留出余量。不要超过 180 秒。
+
+未配状态栏时，可用 `agy-codex-config set --report-progress` 开启对话播报，用 `--no-report-progress` 关闭，或用 `agy-codex-config unset report_progress` 恢复默认。运行中任务下次轮询即可生效。普通轮询只在摘要里展示一次阶段说明或命令。任务列表、进度通知和排障详情保持完整。
+
+`report_progress`、`show_steps` 和 `max_wait_seconds` 仅可写在用户 `config.json` 顶层，两个开关只接受 JSON 布尔值。
 
 已在 macOS 的 agy 1.5.30 交互终端验证。安装原生插件后，将以下字段合并到 `~/.gemini/antigravity-cli/settings.json`，保留其他设置，再新开会话。
 
@@ -237,9 +245,11 @@ agy
 
 状态栏按 `terminal_width` 预留两列，最少使用 40 列，缺少有效宽度时使用 140 列。中文宽字符和全角字符按两列计算，超长时以 `…` 收尾。空闲、关闭持久化或状态不可读时，命令不输出内容并以 0 退出。请确保状态栏和 MCP 服务使用同一个 `AGY_CODEX_STATE_DIR`。如果单独为 MCP 服务指定了 `AGY_CODEX_CONFIG`，请为 `statusLine` 设置相同路径，以同步 `show_steps` 等展示设置。
 
-每个 agy 窗口默认只显示并统计当前工作区的任务，没有匹配任务时不输出。状态栏从标准输入的 JSON 读取 `cwd`，缺失时依次读取 `workspace.current_dir`、`workspace.project_dir`。展示优先级依次为当前目录、同一 Git 工作树、当前目录下的子项目。
+在 macOS 和 Linux 上，状态栏默认只显示并统计当前 agy 进程启动的任务。两个窗口即使打开同一目录也分别计数，切到其他工作树执行的任务仍归启动它的窗口。旧任务没有 `host_pid` 时，通过仍在运行的 `server_pid` 反查宿主。
 
-需要跨项目总览时，在状态栏命令末尾追加 `--all`。此时按全局计数，仍优先展示当前工作区的任务。没有匹配时显示最早启动的任务并标注 `[项目名]`。若工作目录未知，两种模式均按全局计数，显示最早的任务且不加目录标签。POSIX 上最多等待 50 毫秒接收输入。`agy -p` 不启动状态栏。
+状态栏从标准输入读取一个 JSON 对象，最多等待 250 毫秒接收延迟或分段写入的数据。`cwd`、`workspace.current_dir`、`workspace.project_dir` 中至少要有一个绝对路径。输入缺失、无效、超时、进程查询失败或没有匹配任务时，状态栏留空。Windows 或没有 agy 祖先进程的客户端按目录匹配，优先当前目录，其次同一 Git 工作树。非 Git 目录可包含普通子目录，遇到独立仓库即停止。目录匹配无法区分打开同一目录的窗口。
+
+追加 `--all` 可跨窗口计数并标注 `[项目名]`，优先显示本窗口任务，无匹配时显示最早启动的任务。`--workdir 路径` 跨窗口精确筛选指定目录。在交互终端直接运行时默认显示全局进度。`agy -p` 不启动状态栏。
 
 ### 环境变量
 
@@ -257,7 +267,7 @@ MCP 服务进程读取以下环境变量。工具调用显式传入的参数优�
 | `AGY_CODEX_TIMEOUT` | 默认执行时限，以秒为单位，默认为 `0`。 |
 | `AGY_CODEX_STATE_DIR` | 任务记录目录，默认使用 `$XDG_CACHE_HOME/agy-codex/jobs` 或 `~/.cache/agy-codex/jobs`。设为 `off` 或 `none` 可关闭持久化。目录不可写时退回内存。 |
 | `AGY_CODEX_CONFIG` | 用户配置文件路径，默认 `$XDG_CONFIG_HOME/agy-codex/config.json` 或 `~/.config/agy-codex/config.json`。文件在插件目录之外，升级插件不会覆盖；其中的 `max_wait_seconds` 优先于环境变量。 |
-| `AGY_CODEX_MAX_WAIT` | 单次等待的默认秒数和上限。配置文件未提供有效值时生效。默认为 55，可设为 1–300。常见 MCP 客户端会在 60 秒后超时，agy 等支持较长请求的宿主可设为 120–150 秒。 |
+| `AGY_CODEX_MAX_WAIT` | 单次等待的默认秒数和上限。配置文件未提供有效值时生效。默认为 55，可设为 1–1800。[agy 1.5.30 本地帮助与更新日志](examples/agy-cli-setup.md)未说明单次调用的超时秒数或进度通知能否续期。 |
 
 ### 用户与项目配置
 
@@ -326,7 +336,7 @@ printf '%s\n' 'List the main entry points.' | python3 scripts/execute.py --mode 
 | --- | --- |
 | 客户端看不到工具 | 重新打开客户端。方案 A 检查 `agy plugin list`，方案 B 检查 `agy mcp list`。手工注册时，确认脚本绝对路径正确且客户端能启动 `python3`。 |
 | Codex 启动或认证失败 | 用服务进程的环境运行诊断脚本。如果客户端的 `PATH` 不同，设置 `AGY_CODEX_BIN`。检查 Codex 服务商配置。使用登录方式认证时，可运行 `codex login status`。 |
-| `get_codex_result` 静默查询返回 `running` | 本次等待已到期，默认等 55 秒；可在用户配置文件写 `max_wait_seconds`，或设置 `AGY_CODEX_MAX_WAIT`。继续轮询同一编号。需要实时进度或排查停滞时，传 `wait_seconds: 0` 和 `include_progress: true`，可查看最近最多 20 条事件。 |
+| `get_codex_result` 静默查询返回 `running` | 本次等待已到期，默认等 55 秒；可在用户配置文件写 `max_wait_seconds`，或设置 `AGY_CODEX_MAX_WAIT`。继续轮询同一编号。实时进度可用 `agy-codex-watch` 查看。排查停滞时，传 `wait_seconds: 0` 和 `include_progress: true`，可查看最近最多 20 条事件。 |
 | 客户端重连或遗失任务编号 | MCP 重启或 `agy --resume` 后，使用同一状态目录，调用 `list_codex_jobs` 和 `get_codex_result` 找回结果及 `session_id`。若缺少结束记录且服务进程已退出，状态为 `interrupted`。检查已有改动后，按需续接剩余工作。仍在运行的任务由原服务负责取消。 |
 | 任务返回 `timeout` | 任务达到执行时限。检查已留下的修改，以及 `timeout_seconds` 和 `timeout_source`。继续时，用保存的 `session_id`、实际工作目录和合适的 `timeout` 启动新任务。 |
 | 任务被取消 | 先检查实际文件和最近一次结果，再把剩余工作交给 Codex。 |

@@ -25,9 +25,9 @@ Only the operator sets `AGY_CODEX_APPLY_SANDBOX` in the executor environment. Wh
 
 Call `start_codex` with an absolute `workdir` and the chosen `mode`. Supply a self-contained `task` for `read`, `apply` or `review_custom: true`. For Git-scoped reviews, omit `task` and use `mode: review` for uncommitted changes, `review_base` for a base branch or `review_commit` for a single commit. To send custom review instructions, use `review_custom: true` and describe the scope in `task`. Pass `model`, `effort`, `profile` and `timeout` when specified. Omitting `timeout` inherits the configured execution limit. Use `add_dirs` for additional directories the task needs. Keep the returned `job_id`. Sessions persist by default. Use `ephemeral: true` for a one-off job, or `worktree: true` for a separate worktree in `read` or `apply`.
 
-For normal polling, call `get_codex_result` with only `job_id`. Omit `include_progress` and `after_progress`. Each `running` reply already includes `progress_summary`. When it shows real progress, post one short line in the user's language in the main conversation. Immediately call `get_codex_result` again in the same turn, even if there was no update to post. Continue until the job ends. Users should never need to expand tool output with Ctrl+O. The poll window defaults to 55 seconds. Changes to global `max_wait_seconds` take effect on the next call.
+For normal polling, call `get_codex_result` with only `job_id`. Reserve `include_progress` and `after_progress` for diagnostics. On `running` without `report_progress: true`, stay completely silent. Skip analysis and progress updates. Let `statusLine` or `agy-codex-watch` show live progress. With `report_progress: true`, post one short line in the user's language in the main conversation only when `progress_summary` shows a substantive new stage. Ignore timer and counter changes. Never repeat a waiting message. In either case immediately call `get_codex_result` again in the same turn until the job ends. The poll window defaults to 55 seconds. Changes to global `max_wait_seconds` take effect on the next call.
 
-For parallel jobs, prefer one `wait_codex_jobs` call with their `job_ids`. It wakes on the first completion. Continue with `running_job_ids`, or pass `wait_all: true` to wait for all jobs within the window.
+For parallel jobs, call `wait_codex_jobs` with only `job_ids`. Apply the same reporting rule per job. It wakes on the first completion. Continue with `running_job_ids`, or pass `wait_all: true` to wait for all jobs within the window.
 
 For suspected stalls, compare `idle_seconds`, `progress_seq`, `active_command_seconds` and `last_note`. Inspect raw events with `wait_seconds: 0` and `include_progress: true` or run `agy-codex-watch --once`. Reserve `after_progress` for incremental diagnostics because any new event wakes the poll. Advance with `next_cursor` when present, otherwise `last_progress.seq`.
 
@@ -41,7 +41,7 @@ For a launch, registration or CLI capability failure, run `agy-codex-doctor` for
 
 In the default restricted sandboxes, especially on macOS, keep Chrome and other GUI apps on the host. Verify rendered pages and WebGL in the host browser and pass screenshots via `images` for follow-up.
 
-On hosts such as Antigravity (`agy`) with a fast, lightweight subagent, you may delegate dispatch, polling and evidence collection, including running agreed tests and gathering `git diff --stat` and relevant diff snippets. The primary model must report progress, plan the work, inspect critical diffs and behavior, and decide final acceptance.
+On hosts such as Antigravity (`agy`) with a fast, lightweight subagent, you may delegate dispatch, polling and evidence collection, including running agreed tests and gathering `git diff --stat` and relevant diff snippets. The primary model must follow the reporting rule above, plan the work, inspect critical diffs and behavior, and decide final acceptance.
 
 Read the files and diff hunks needed for the decision. Avoid repeat full-file reads before and after Codex. Between independent milestones, use `/compact` or start a fresh conversation.
 

@@ -6,11 +6,11 @@
 
 调用 `start_codex` 并保存 `job_id`。只读审查可以并行。Git 实施前检查已有改动和工作树，多个独立写任务优先各传 `worktree: true`。按返回的 `worktree_path` 核查、整合并测试。原目录并发写入时用 `allow_concurrent: true` 并为每个任务声明互不重叠的 `write_scope`。
 
-单任务用 `get_codex_result` 只传 `job_id`，静默等到结束或本次等待到期。并行任务优先用 `wait_codex_jobs`，默认等首个任务结束，后续只传剩余编号。要等全部任务可传 `wait_all: true`。仅在用户要求实时进度或疑似停滞时，用 `wait_seconds: 0` 配合 `include_progress: true` 或进度游标。
+单任务用 `get_codex_result` 只传 `job_id`，静默等到结束或本次等待到期。并行任务优先用 `wait_codex_jobs`，默认等首个任务结束，后续只传剩余编号。要等全部任务可传 `wait_all: true`。仅在排障时用 `wait_seconds: 0` 配合 `include_progress: true` 或单任务游标 `after_progress`。
 
 可由轻量子 Agent 派发任务、静默轮询、运行约定测试并收集关键差异片段。主会话负责规划、检查关键差异与实际行为，并决定是否验收。验收发现缺口时，用返回的 `session_id` 继续返工。用户叫停时用 `cancel_codex`，检查部分改动。
 
-阶段变化时用一行播报 `progress_summary`。疑似停滞时对比 `idle_seconds`、`progress_seq`、当前命令时长和最近说明。批量任务结束后检查 `all_succeeded`。
+普通轮询返回 `running` 时，若没有 `report_progress: true`，完全静默，不分析、不播报。仅在有该标记且 `progress_summary` 显示实质新阶段时，用用户语言简短播报一行。无论是否播报，都在同一轮立即继续轮询。疑似停滞时对比 `idle_seconds`、`progress_seq`、当前命令时长和最近说明。批量任务结束后检查 `all_succeeded`。
 
 `files_changed` 合并文件事件和 Git 或目录快照，包含 shell 写入。检查 `scope_violations` 中的越界路径。若有 `files_changed_complete: false`，补查工作目录；若有 `files_changed_shared_workdir: true`，核对并发改动的归属。
 
