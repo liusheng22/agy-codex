@@ -2,6 +2,8 @@ English | [简体中文](README.zh-CN.md)
 
 # AGY Codex
 
+[![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-liusheng22-agy-codex-4e1c23f4/badge.svg)](https://www.tensorblock.co/mcp/servers/github-liusheng22-agy-codex-4e1c23f4)
+
 **Antigravity + Codex bridge.** Plan and accept in Antigravity (`agy`); hand implementation and code review to your local Codex CLI as tracked jobs you can wait on, cancel, and resume after a restart.
 
 <!-- mcp-name: io.github.liusheng22/agy-codex -->
