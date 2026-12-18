@@ -2,6 +2,8 @@
 
 # AGY Codex
 
+[![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-liusheng22-agy-codex-4e1c23f4/badge.svg)](https://www.tensorblock.co/mcp/servers/github-liusheng22-agy-codex-4e1c23f4)
+
 **Antigravity + Codex 桥。** 规划和验收留在 Antigravity（`agy`），实施和代码审查交给本机 Codex CLI；每次交接都是一个可追踪的任务。
 
 [![M8ven Score](https://m8ven.ai/badge/mcp/liusheng22/agy-codex)](https://m8ven.ai/mcp/liusheng22/agy-codex?s=readme)
